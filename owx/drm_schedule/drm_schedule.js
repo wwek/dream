@@ -1071,31 +1071,29 @@ window.kiwi_drm_click = function(index) {
                                 console.warn('[DRM Schedule] tuneableFrequencyDisplay not available');
                             }
 
-                            // 步骤3: 再次确保模式是 DRM
+                            // 步骤3: 频率切换后立即强制DRM模式
                             setTimeout(function() {
-                                var currentDemod = panel.getDemodulator();
-                                if (currentDemod && currentDemod.get_modulation() !== 'drm') {
-                                    panel.setMode('drm');
-                                    console.log('[DRM Schedule] Step 3: Re-set mode to DRM');
-                                } else {
-                                    console.log('[DRM Schedule] Step 3: Mode is already DRM');
-                                }
+                                panel.setMode('drm');
+                                console.log('[DRM Schedule] Step 3: Force DRM mode after frequency change');
 
-                                // 步骤4: 最后再次确认 DRM 模式并清除标志
+                                // 步骤4: 再次确认 DRM 模式
                                 setTimeout(function() {
-                                    var finalDemod = panel.getDemodulator();
-                                    if (finalDemod && finalDemod.get_modulation() !== 'drm') {
-                                        panel.setMode('drm');
-                                        console.log('[DRM Schedule] Step 4: Final set mode to DRM');
-                                    }
+                                    panel.setMode('drm');
+                                    console.log('[DRM Schedule] Step 4: Re-confirm DRM mode');
 
-                                    // 延长等待时间再清除标志
+                                    // 步骤5: 最后再次强制 DRM 模式并清除标志
                                     setTimeout(function() {
-                                        DRM_Schedule.isTuning = false;
-                                        console.log('[DRM Schedule] Tuning completed');
-                                    }, 500);
-                                }, 200);
-                            }, 100);
+                                        panel.setMode('drm');
+                                        console.log('[DRM Schedule] Step 5: Final DRM mode enforcement');
+
+                                        // 延长等待时间再清除标志(从500ms增加到1000ms)
+                                        setTimeout(function() {
+                                            DRM_Schedule.isTuning = false;
+                                            console.log('[DRM Schedule] Tuning completed, isTuning flag cleared');
+                                        }, 1000);
+                                    }, 300);
+                                }, 300);
+                            }, 200);
                         } catch(err) {
                             console.error('[DRM Schedule] Frequency setting error:', err);
                             DRM_Schedule.isTuning = false;
