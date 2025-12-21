@@ -168,7 +168,7 @@
 .drm-media-item {
     display: inline-flex;
     align-items: center;
-    gap: 4px;
+    gap: 2px;
 }
 
 /* Media 方框指示灯 */
@@ -490,7 +490,8 @@
 /* 使用更具体的选择器避免与 drm_schedule.css 冲突 */
 .drm-time-row .drm-time-label {
     position: static;
-    /* 覆盖 drm_schedule.css 的 absolute */
+    margin-left: 0;
+    top: auto;
     color: #888;
     font-weight: 500;
     flex-shrink: 0;
