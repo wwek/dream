@@ -15,7 +15,7 @@
 
 /* 父容器样式 */
 #openwebrx-panel-metadata-drm {
-    min-width: 320px;
+    min-width: 360px;
     /* 适度的最小宽度，保证布局美观 */
 }
 
@@ -495,6 +495,9 @@
     color: #888;
     font-weight: 500;
     flex-shrink: 0;
+    min-width: 50px;
+    /* 固定宽度让时间值对齐 */
+    display: inline-block;
 }
 
 .drm-time-item .drm-value {
