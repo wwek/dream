@@ -452,11 +452,10 @@
 .drm-time-row {
     display: flex;
     flex-direction: column;
-    /* 垂直排列，适应窄宽度 */
-    align-items: flex-start;  /* 左对齐 */
+    align-items: flex-start;
     gap: 2px;
-    margin-top: 6px;
-    padding-top: 4px;
+    margin: 6px 0 0 0;
+    padding: 4px 0 0 0;  /* 只有顶部 padding，左侧为 0 和 Services 对齐 */
     border-top: 1px solid #444;
     font-size: 12px;
 }
