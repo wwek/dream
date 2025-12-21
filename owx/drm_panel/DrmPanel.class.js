@@ -184,8 +184,7 @@ function DrmPanel(el) {
 
     this.clear();
 
-    // 确保面板初始显示（即使没有数据）
-    this.$container.show();
+    // 注意：不再强制显示，让 MetaPanel 系统根据当前解调模式控制
 }
 
 DrmPanel.prototype = new MetaPanel();
@@ -222,10 +221,9 @@ DrmPanel.prototype.update = function(data) {
         }
     }
 
-    // 如果没有有效数据，清空并显示默认状态
+    // 如果没有有效数据，清空状态
     if (!value) {
         this.clear();
-        this.$container.show();  // 确保面板显示，即使没有数据
         return;
     }
 
@@ -947,6 +945,6 @@ DrmPanel.prototype.clear = function() {
     // 清空服务列表
     this.$container.find('[data-drm-services]').empty();
 
-    // 保持面板显示，即使没有数据（用户要求）
-    // this.$container.hide();
+    // 注意：不在 clear() 中控制面板显示/隐藏
+    // MetaPanel 系统会根据当前解调模式自动控制面板的显示/隐藏
 };

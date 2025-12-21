@@ -144,15 +144,9 @@ function registerDrmPanel() {
             // 第二步：清空现有内容
             $drmPanel.empty();
 
-            // 第三步：重置面板属性
+            // 第三步：重置面板属性 - 不使用 !important，让 MetaPanel 系统正常控制
             $drmPanel
                 .removeClass('hidden')
-                .css({
-                    'display': 'block !important',
-                    'visibility': 'visible !important',
-                    'opacity': '1 !important'
-                })
-                .show()
                 .attr('data-panel-name', 'metadata-drm')
                 .addClass('openwebrx-panel openwebrx-meta-panel');
         } else {
@@ -227,12 +221,8 @@ function registerDrmPanel() {
             }
         }
 
-        // 强制显示面板（最终保障）
-        $panel.show().css({
-            'display': 'block !important',
-            'visibility': 'visible !important',
-            'opacity': '1 !important'
-        });
+        // 注意：不再强制显示面板，让 MetaPanel 系统根据当前模式控制显示/隐藏
+        // 只有在 DRM 模式激活时，MetaPanel 会自动显示此面板
 
         // 触发自定义事件，通知其他插件
         $(document).trigger('event:drm_panel_registered');
