@@ -601,134 +601,127 @@ std::string CStatusBroadcast::CollectStatusJSON()
 
     if (pDataDecoder != nullptr)
     {
-        // UNIFIED SERVICE PROCESSING: Single-pass iteration for both detection and extraction
-        // ✅ Reads directly from Parameters.Service[] (works regardless of DataDecoder state)
-        // ✅ Does not depend on eAppType[] which may not be initialized for all PacketIDs
-        // ✅ Compatible with both Qt GUI (user-selected services) and CLI mode (all services)
-        // ✅ Optimized: Single loop instead of two separate phases
-
-        // 🛡️ SAFETY: Validate Service vector size before iteration
-        int iMaxServices = std::min(static_cast<int>(Parameters.Service.size()), MAX_NUM_SERVICES);
-
+        // STEP 1: Domain-aware availability detection from SDC service parameters.
+        // Dream 2.3 only checked iUserAppIdent == DAB_AT_EPG (7) / MOTSLIDESHOW (2).
+        // DRM-domain 16-bit AppIDs (ETSI TS 101 968: 1=EPG, 2=Journaline, 4=SlideShow)
+        // and FAC-signalled EPG/Logo services were therefore missed (e.g. CNR-1 on
+        // 6030 / 13825 kHz), leaving the Guide / Slideshow indicators dark.
+        const int iMaxServices = std::min(static_cast<int>(Parameters.Service.size()), MAX_NUM_SERVICES);
         for (int iServiceId = 0; iServiceId < iMaxServices; iServiceId++)
         {
             CService service = Parameters.Service[iServiceId];
+            if (!service.IsActive() || service.eAudDataFlag != CService::SF_DATA)
+                continue;
 
-            // Only process active data services
-            if (service.IsActive() && service.eAudDataFlag == CService::SF_DATA)
+            const int iPacketID = service.DataParam.iPacketID;
+            if (iPacketID < 0 || iPacketID >= MAX_NUM_PACK_PER_STREAM)
+                continue;
+
+            const int iUserAppIdent = service.DataParam.iUserAppIdent;
+            const CDataParam::EApplDomain eDomain = service.DataParam.eAppDomain;
+
+            if (eDomain == CDataParam::AD_DAB_SPEC_APP)
             {
-                int iPacketID = service.DataParam.iPacketID;
-                int iUserAppIdent = service.DataParam.iUserAppIdent;
-
-                // 🛡️ SAFETY: Validate PacketID boundary (0-3)
-                if (iPacketID < 0 || iPacketID >= MAX_NUM_PACK_PER_STREAM)
-                {
-                    continue;  // Skip invalid PacketID to prevent array access violations
-                }
-
-                // STEP 1: Mark service as available (always runs, even if no new content)
                 switch (iUserAppIdent)
                 {
-                    case DAB_AT_EPG:
-                        bHasProgramGuide = true;
-                        break;
-                    case DAB_AT_JOURNALINE:
-                        bHasJournaline = true;
-                        break;
-                    case DAB_AT_MOTSLIDESHOW:
-                        bHasSlideshow = true;
-                        break;
-                    default:
-                        break;
-                }
-
-                // STEP 2: Try to extract new content (only if MOT decoder exists and has data)
-                // ⚠️ pMOTApp may be null if DataDecoder hasn't initialized this PacketID yet
-                CMOTDABDec* pMOTApp = pDataDecoder->getApplication(iPacketID);
-
-                if (pMOTApp != nullptr && pMOTApp->NewObjectAvailable())
-                {
-                    // Extract new object from queue (EVENT-DRIVEN: only when available)
-                    CMOTObject NewObj;
-                    pMOTApp->GetNextObject(NewObj);
-
-                    // Generate unique key for tracking: "appType_transportID"
-                    std::ostringstream keyStream;
-                    keyStream << iUserAppIdent << "_" << NewObj.TransportID;
-                    std::string strMediaKey = keyStream.str();
-
-                    // Check if this is truly new content (compare with last pushed version)
-                    time_t currentObjTime = time(nullptr);  // Use current time as timestamp
-                    bool bIsNewContent = false;
-
-                    auto it = mapLastPushedMedia.find(strMediaKey);
-                    if (it == mapLastPushedMedia.end() || NewObj.iUniqueBodyVersion != it->second)
-                    {
-                        bIsNewContent = true;
-                        mapLastPushedMedia[strMediaKey] = NewObj.iUniqueBodyVersion;  // Store version instead of timestamp
-                    }
-
-                    // Extract content based on application type
-                    switch (iUserAppIdent)
-                    {
-                    case DAB_AT_EPG:
-                        // Extract EPG content if new
-                        if (bIsNewContent && NewObj.Body.vecData.Size() > 0)
-                        {
-                            // 🛡️ SAFETY: Validate data pointer before accessing vecData[0]
-                            const unsigned char* pData = reinterpret_cast<const unsigned char*>(&NewObj.Body.vecData[0]);
-                            if (pData != nullptr)
-                            {
-                                if (bHasMediaContent) mediaContentJson << ",";
-                                mediaContentJson << "\"program_guide\":{";
-                                mediaContentJson << "\"timestamp\":" << currentObjTime;
-                                mediaContentJson << ",\"name\":\"" << JsonEscape(NewObj.strName) << "\"";
-                                mediaContentJson << ",\"description\":\"" << JsonEscape(NewObj.strContentDescription) << "\"";
-                                mediaContentJson << ",\"size\":" << NewObj.Body.vecData.Size();
-                                // Base64 encode body data
-                                std::string base64Data = Base64Encode(pData, NewObj.Body.vecData.Size());
-                                mediaContentJson << ",\"data\":\"" << base64Data << "\"";
-                                mediaContentJson << "}";
-                                bHasMediaContent = true;
-                            }
-                        }
-                        break;
-
-                    case DAB_AT_JOURNALINE:
-                        // Journaline uses different handling via GetNews()
-                        // Note: Journaline doesn't use MOT NewObjectAvailable() mechanism
-                        // Extracting full Journaline tree is too complex for real-time broadcast
-                        // Flag is set in Phase 1, no content extraction needed here
-                        break;
-
-                    case DAB_AT_MOTSLIDESHOW:
-                        // Extract Slideshow image if new (flag already set in Phase 1)
-                        if (bIsNewContent && NewObj.Body.vecData.Size() > 0)
-                        {
-                            // 🛡️ SAFETY: Validate data pointer before accessing vecData[0]
-                            const unsigned char* pData = reinterpret_cast<const unsigned char*>(&NewObj.Body.vecData[0]);
-                            if (pData != nullptr)
-                            {
-                                if (bHasMediaContent) mediaContentJson << ",";
-                                mediaContentJson << "\"slideshow\":{";
-                                mediaContentJson << "\"timestamp\":" << currentObjTime;
-                                mediaContentJson << ",\"name\":\"" << JsonEscape(NewObj.strName) << "\"";
-                                mediaContentJson << ",\"mime\":\"" << JsonEscape(NewObj.strMimeType) << "\"";
-                                mediaContentJson << ",\"size\":" << NewObj.Body.vecData.Size();
-                                // Base64 encode image data
-                                std::string base64Data = Base64Encode(pData, NewObj.Body.vecData.Size());
-                                mediaContentJson << ",\"data\":\"" << base64Data << "\"";
-                                mediaContentJson << "}";
-                                bHasMediaContent = true;
-                            }
-                        }
-                        break;
-
-                    default:
-                        break;
-                    }
+                case DAB_AT_EPG:         bHasProgramGuide = true; break;
+                case DAB_AT_JOURNALINE:  bHasJournaline = true;   break;
+                case DAB_AT_MOTSLIDESHOW: bHasSlideshow = true;   break;
+                default: break;
                 }
             }
+            else if (eDomain == CDataParam::AD_DRM_SPEC_APP)
+            {
+                // FAC Application identifiers reused as DRM-domain AppIDs.
+                switch (iUserAppIdent)
+                {
+                case 0x0001: bHasProgramGuide = true; break;
+                case 0x0002: bHasJournaline = true;   break;
+                case 0x0004: bHasSlideshow = true;    break;
+                default: break;
+                }
+            }
+        }
+
+        // STEP 2: Iterate all MOT applications directly, regardless of how the
+        // service was signalled (DAB domain, DRM domain, FAC AppID, or PAD).
+        for (int iPacketID = 0; iPacketID < MAX_NUM_PACK_PER_STREAM; iPacketID++)
+        {
+            CMOTDABDec* pMOTApp = pDataDecoder->getApplication(iPacketID);
+            if (pMOTApp == nullptr || !pMOTApp->NewObjectAvailable())
+                continue;
+
+            CMOTObject NewObj;
+            pMOTApp->GetNextObject(NewObj);
+            if (NewObj.Body.vecData.Size() == 0)
+                continue;
+
+            const unsigned char* pData =
+                reinterpret_cast<const unsigned char*>(&NewObj.Body.vecData[0]);
+            const size_t iSize = NewObj.Body.vecData.Size();
+
+            // Prefer the decoder's application type; fall back to MOT content
+            // sniffing so non-standard / DRMed-signalled EPG and logos still work.
+            CDataDecoder::EAppType eAppType = pDataDecoder->GetAppType(iPacketID);
+            bool bIsEpg = (eAppType == CDataDecoder::AT_EPG);
+            bool bIsImage = (eAppType == CDataDecoder::AT_MOTSLIDESHOW);
+
+            if (!bIsEpg && !bIsImage)
+            {
+                // ETSI TS 102 371 binary EPG starts with tag 0x02 (<epg>);
+                // plain XML EPG starts with "<?xml" or "<epg".
+                if ((iSize > 2 && pData[0] == 0x02 && pData[1] > 0 && pData[1] < 0xFE) ||
+                    (iSize > 4 && pData[0] == '<'))
+                {
+                    bIsEpg = true;
+                }
+                else if ((iSize > 2 && pData[0] == 0xFF && pData[1] == 0xD8) ||
+                        (iSize > 8 && pData[0] == 0x89 && pData[1] == 'P' &&
+                         pData[2] == 'N' && pData[3] == 'G') ||
+                        (iSize > 6 && pData[0] == 'G' && pData[1] == 'I' && pData[2] == 'F') ||
+                        NewObj.strMimeType.find("image/") == 0)
+                {
+                    bIsImage = true;
+                }
+            }
+            if (!bIsEpg && !bIsImage)
+                continue;
+
+            // Deduplicate new MOT object versions per packet ID + transport ID.
+            std::ostringstream keyStream;
+            keyStream << iPacketID << "_" << NewObj.TransportID;
+            const std::string strMediaKey = keyStream.str();
+            const time_t currentObjTime = time(nullptr);
+
+            auto it = mapLastPushedMedia.find(strMediaKey);
+            if (it != mapLastPushedMedia.end() && NewObj.iUniqueBodyVersion == it->second)
+                continue;
+            mapLastPushedMedia[strMediaKey] = NewObj.iUniqueBodyVersion;
+
+            if (bHasMediaContent) mediaContentJson << ",";
+            if (bIsEpg)
+            {
+                bHasProgramGuide = true;
+                mediaContentJson << "\"program_guide\":{";
+                mediaContentJson << "\"timestamp\":" << currentObjTime;
+                mediaContentJson << ",\"name\":\"" << JsonEscape(NewObj.strName) << "\"";
+                mediaContentJson << ",\"description\":\"" << JsonEscape(NewObj.strContentDescription) << "\"";
+                mediaContentJson << ",\"size\":" << iSize;
+                mediaContentJson << ",\"data\":\"" << Base64Encode(pData, iSize) << "\"";
+                mediaContentJson << "}";
+            }
+            else
+            {
+                bHasSlideshow = true;
+                mediaContentJson << "\"slideshow\":{";
+                mediaContentJson << "\"timestamp\":" << currentObjTime;
+                mediaContentJson << ",\"name\":\"" << JsonEscape(NewObj.strName) << "\"";
+                mediaContentJson << ",\"mime\":\"" << JsonEscape(NewObj.strMimeType) << "\"";
+                mediaContentJson << ",\"size\":" << iSize;
+                mediaContentJson << ",\"data\":\"" << Base64Encode(pData, iSize) << "\"";
+                mediaContentJson << "}";
+            }
+            bHasMediaContent = true;
         }
     }
 
