@@ -43,6 +43,9 @@
 #include "util/StatusBroadcast.h"
 #include "Version.h"
 #include <iostream>
+#include <unistd.h>
+
+int g_iDreamPcmFd = -1;
 
 int
 main(int argc, char **argv)
@@ -55,6 +58,15 @@ main(int argc, char **argv)
 		string mode = Settings.Get("command", "mode", string());
 		if (mode == "receive")
 		{
+			/* Reserve the real stdout for raw PCM only: keep a private dup of it,
+			   then point fd 1 at stderr so all stray printf/cout/puts go to the log. */
+			if (g_iDreamPcmFd < 0) {
+				int pcmFd = dup(STDOUT_FILENO);
+				if (pcmFd >= 0) {
+					g_iDreamPcmFd = pcmFd;
+					dup2(STDERR_FILENO, STDOUT_FILENO);
+				}
+			}
 			CDRMSimulation DRMSimulation;
 			CDRMReceiver DRMReceiver(&Settings);
 

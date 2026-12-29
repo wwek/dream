@@ -333,3 +333,8 @@ inline _SAMPLE Real2Sample(const _REAL rInput)
 
 
 #endif // !defined(DEF_H__3B0BA660_CA63_4344_BB2B_23E7A0D31912__INCLUDED_)
+
+/* Dedicated PCM output fd for console mode (stdout is reserved for raw PCM).
+   Set up in main(): stdout is redirected to stderr so that any stray
+   printf/cout/puts (e.g. DABMOT debug output) cannot corrupt the PCM stream. */
+extern int g_iDreamPcmFd;
