@@ -32,6 +32,7 @@ jobs:
             libfftw3-dev \
             libpcap-dev \
             zlib1g-dev \
+            libspeexdsp-dev \
             libsndfile1-dev \
             libasound2-dev \
             libgps-dev
@@ -70,7 +71,8 @@ jobs:
             libfdk-aac-dev \
             libfftw3-dev \
             libpcap-dev \
-            zlib1g-dev
+            zlib1g-dev \
+            libspeexdsp-dev
 
       - name: Build with CONFIG+=qtconsole
         run: |
