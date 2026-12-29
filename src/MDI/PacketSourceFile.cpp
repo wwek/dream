@@ -220,7 +220,7 @@ CPacketSourceFile::readFF(vector<_BYTE>& vecbydata, int& interval)
         {
             if(len != 8)
             {
-                cout << "weird length in FF " << int(len) << " expected 8" << endl;
+                cerr << "weird length in FF " << int(len) << " expected 8" << endl;
                 fclose((FILE *) pF);
                 pF = 0;
                 return;
@@ -245,7 +245,7 @@ CPacketSourceFile::readFF(vector<_BYTE>& vecbydata, int& interval)
         }
         else
         {
-            cout << "unkown tag packet in FF " << tag << endl;
+            cerr << "unkown tag packet in FF " << tag << endl;
             fseek((FILE*)pF, len, SEEK_CUR);
         }
     }

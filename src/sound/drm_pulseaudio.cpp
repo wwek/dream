@@ -27,6 +27,7 @@
 \******************************************************************************/
 
 #include <unistd.h>
+#include <cerrno>
 #include <ctime>
 #include <cstring>
 #include <cstdlib>
@@ -77,6 +78,8 @@ static int StdoutWrite(const char *buf, size_t count)
     ssize_t chunk;
     while (count > 0) {
         chunk = write(fd, buf, count);
+        if (chunk < 0 && errno == EINTR)
+            continue;
         if (chunk <= 0)
             return 1;
         buf += chunk;
