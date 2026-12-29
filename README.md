@@ -35,6 +35,9 @@ docker buildx prune -af
 ### debian build
 ./build-debian-console.sh
 
+# Or build directly with OpenWebRX+ preset (console + fdk-aac, disables gps/sndfile/alsa)
+qmake CONFIG+=owrx dream.pro && make -j$(nproc)
+
 # Run
 ./dream --help
 

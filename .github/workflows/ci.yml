@@ -1,0 +1,131 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  linux-console-and-owrx:
+    name: Linux Console & OpenWebRX+ Preset
+    runs-on: ubuntu-24.04
+    env:
+      QT_SELECT: qt5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies (including conflicting optional dev libs)
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            qt5-qmake \
+            qtbase5-dev \
+            libpulse-dev \
+            libfdk-aac-dev \
+            libfftw3-dev \
+            libpcap-dev \
+            zlib1g-dev \
+            libsndfile1-dev \
+            libasound2-dev \
+            libgps-dev
+
+      - name: Build with CONFIG+=owrx
+        run: |
+          qmake CONFIG+=owrx dream.pro
+          make -j$(nproc)
+
+      - name: Verify linked libraries and CLI
+        run: |
+          ldd ./dream
+          ldd ./dream | grep -q libfdk-aac
+          ! ldd ./dream | grep -E 'libsndfile|libasound|libgps'
+          ./dream --version | grep -q '2.2.5'
+          ./dream --help
+
+  linux-qtconsole:
+    name: Linux Qt Console
+    runs-on: ubuntu-24.04
+    env:
+      QT_SELECT: qt5
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            qt5-qmake \
+            qtbase5-dev \
+            libpulse-dev \
+            libfdk-aac-dev \
+            libfftw3-dev \
+            libpcap-dev \
+            zlib1g-dev
+
+      - name: Build with CONFIG+=qtconsole
+        run: |
+          qmake CONFIG+=qtconsole dream.pro
+          make -j$(nproc)
+
+      - name: Verify CLI
+        run: |
+          ./dream --help
+
+  linux-deb:
+    name: Linux Debian Package
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            debhelper \
+            dpkg-dev \
+            fakeroot \
+            pkg-config \
+            qt5-qmake \
+            qtbase5-dev \
+            libpulse-dev \
+            libfdk-aac-dev \
+            libfftw3-dev \
+            libpcap-dev \
+            zlib1g-dev \
+            libopus-dev \
+            libspeexdsp-dev \
+            libsndfile1-dev \
+            libasound2-dev \
+            libgps-dev
+
+      - name: Build Debian package
+        run: |
+          dpkg-buildpackage -b -us -uc -j$(nproc)
+          mkdir -p dist
+          cp ../*.deb dist/
+
+      - name: Verify Debian package contents
+        run: |
+          dpkg-deb -I dist/*.deb
+          dpkg-deb -c dist/*.deb
+          dpkg-deb -c dist/*.deb | grep -q '\./usr/bin/dream'
+          ! dpkg-deb -f dist/*.deb Depends | grep -E 'libsndfile|libasound|libgps'
+
+      - name: Upload Debian package artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dream-deb-ubuntu-24.04
+          path: dist/*.deb
+          if-no-files-found: error

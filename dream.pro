@@ -23,6 +23,10 @@ CONFIG(debug, debug|release) {
 else {
     DEBUG_MESSAGE = release
 }
+# OpenWebRX+ preset: enable console + fdk-aac and disable conflicting optional libs
+owrx {
+    CONFIG += console fdk-aac no_gps no_sndfile no_alsa
+}
 console {
     QT -= core gui
     DEFINES += USE_CONSOLEIO
@@ -162,7 +166,7 @@ macx {
     # Fix for modern macOS: Remove deprecated AGL framework
     QMAKE_LIBS_OPENGL = -framework OpenGL
     QMAKE_INCDIR_OPENGL = /System/Library/Frameworks/OpenGL.framework/Headers
-    packagesExist(sndfile) {
+    !no_sndfile:packagesExist(sndfile) {
         CONFIG += sndfile
     }
     packagesExist(hamlib) {
@@ -189,8 +193,11 @@ android {
     QT += svg multimedia
 }
 unix {
-    target.path = /usr/bin
-    documentation.path = /usr/share/man/man1
+    isEmpty(PREFIX) {
+        PREFIX = /usr
+    }
+    target.path = $$PREFIX/bin
+    documentation.path = $$PREFIX/share/man/man1
     documentation.files = linux/dream.1
     INSTALLS += documentation
     INSTALLS += target
@@ -230,7 +237,7 @@ unix:!cross_compile {
         }
     }
     qt5|contains(QT_VERSION, ^4\\.8.*) {
-      packagesExist(sndfile) {
+      !no_sndfile:packagesExist(sndfile) {
         CONFIG += sndfile
       }
       packagesExist(hamlib) {
@@ -247,9 +254,11 @@ unix:!cross_compile {
       }
     }
     else {
-      exists(/usr/include/sndfile.h) | \
-      exists(/usr/local/include/sndfile.h) {
-        CONFIG += sndfile
+      !no_sndfile {
+        exists(/usr/include/sndfile.h) | \
+        exists(/usr/local/include/sndfile.h) {
+          CONFIG += sndfile
+        }
       }
       exists(/usr/include/hamlib/rig.h) | \
       exists(/usr/local/include/hamlib/rig.h) {
@@ -306,7 +315,8 @@ win32 {
   }
   mxe {
     message('MXE')
-    !minimal:CONFIG += sndfile hamlib opus
+    !minimal:CONFIG += hamlib opus
+    !minimal:!no_sndfile:CONFIG += sndfile
     minimal {
         HEADERS += src/windows/Sound.h
         SOURCES += src/windows/Sound.cpp
@@ -322,7 +332,7 @@ win32 {
     exists($$PWD/include/hamlib/rig.h) {
       CONFIG += hamlib
     }
-    exists($$PWD/include/sndfile.h) {
+    !no_sndfile:exists($$PWD/include/sndfile.h) {
         CONFIG += sndfile
     }
     exists($$PWD/include/opus/opus.h) {
@@ -330,6 +340,11 @@ win32 {
     }
   }
 }
+# Explicit disable switches: ensure disabled features never add defines or libs
+no_gps:CONFIG -= gps
+no_sndfile:CONFIG -= sndfile
+no_alsa:CONFIG -= alsa
+
 fdk-aac {
      DEFINES += HAVE_LIBFDK_AAC HAVE_USAC
      LIBS += -lfdk-aac

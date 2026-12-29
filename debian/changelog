@@ -1,3 +1,15 @@
+dream (2.2.5-1) unstable; urgency=medium
+
+  * Merge PR #6 to fix MOT debug output corrupting raw stdout PCM stream
+    with 1-byte misalignment noise.
+  * Fix cross-target linking (qtconsole/GUI), Windows macro guards, and
+    stdout redirection scoping for raw PCM output.
+  * Add CONFIG+=no_gps, no_sndfile, no_alsa, and owrx preset in dream.pro.
+  * Update Debian packaging for modern Debian/Ubuntu OpenWebRX+ builds
+    and bump version to 2.2.5.
+
+ -- wwek <licoolgo@gmail.com>  Tue, 29 Dec 2026 11:34:03 +0800
+
 dream (2.2-2) unstable; urgency=medium
 
   * xHE-AAC supported
