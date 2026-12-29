@@ -332,9 +332,9 @@ inline _SAMPLE Real2Sample(const _REAL rInput)
 }
 
 
-#endif // !defined(DEF_H__3B0BA660_CA63_4344_BB2B_23E7A0D31912__INCLUDED_)
-
-/* Dedicated PCM output fd for console mode (stdout is reserved for raw PCM).
-   Set up in main(): stdout is redirected to stderr so that any stray
-   printf/cout/puts (e.g. DABMOT debug output) cannot corrupt the PCM stream. */
+/* 控制台模式使用 "-O -" 时用于原始 PCM 输出的专用文件描述符。
+   在 main() 中备份真实 stdout 后将 fd 1 重定向至 stderr，
+   避免杂散 printf/cout/puts 污染 PCM 字节流。 */
 extern int g_iDreamPcmFd;
+
+#endif // !defined(DEF_H__3B0BA660_CA63_4344_BB2B_23E7A0D31912__INCLUDED_)

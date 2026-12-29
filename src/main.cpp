@@ -43,9 +43,11 @@
 #include "util/StatusBroadcast.h"
 #include "Version.h"
 #include <iostream>
-#include <unistd.h>
-
-int g_iDreamPcmFd = -1;
+#ifndef _WIN32
+# include <unistd.h>
+# include <fcntl.h>
+# include <cerrno>
+#endif
 
 int
 main(int argc, char **argv)
@@ -58,15 +60,54 @@ main(int argc, char **argv)
 		string mode = Settings.Get("command", "mode", string());
 		if (mode == "receive")
 		{
-			/* Reserve the real stdout for raw PCM only: keep a private dup of it,
-			   then point fd 1 at stderr so all stray printf/cout/puts go to the log. */
-			if (g_iDreamPcmFd < 0) {
+#ifndef _WIN32
+			/* 仅在输出设备为 "-"（stdout 原始 PCM）时备份真实 stdout 并把 fd 1 重定向到 stderr，
+			   避免杂散日志污染 PCM 流，同时不改变其他输出模式的标准输出契约。 */
+			if (Settings.Get("Receiver", "snddevout", string()) == "-" && g_iDreamPcmFd < 0)
+			{
+				fflush(stdout);
+				cout.flush();
+# ifdef F_DUPFD_CLOEXEC
+				int pcmFd = fcntl(STDOUT_FILENO, F_DUPFD_CLOEXEC, 0);
+# else
 				int pcmFd = dup(STDOUT_FILENO);
-				if (pcmFd >= 0) {
-					g_iDreamPcmFd = pcmFd;
-					dup2(STDERR_FILENO, STDOUT_FILENO);
+				if (pcmFd >= 0)
+					fcntl(pcmFd, F_SETFD, FD_CLOEXEC);
+# endif
+				if (pcmFd >= 0)
+				{
+					int rc;
+					do
+					{
+						rc = dup2(STDERR_FILENO, STDOUT_FILENO);
+					}
+					while (rc < 0 && errno == EINTR);
+
+					if (rc >= 0)
+					{
+						g_iDreamPcmFd = pcmFd;
+					}
+					else
+					{
+						close(pcmFd);
+					}
 				}
 			}
+
+			/* 作用域守卫：确保异常退出路径也能关闭并重置专用 PCM fd */
+			struct CPcmFdGuard
+			{
+				void Close()
+				{
+					if (g_iDreamPcmFd >= 0)
+					{
+						close(g_iDreamPcmFd);
+						g_iDreamPcmFd = -1;
+					}
+				}
+				~CPcmFdGuard() { Close(); }
+			} pcmFdGuard;
+#endif
 			CDRMSimulation DRMSimulation;
 			CDRMReceiver DRMReceiver(&Settings);
 
@@ -114,6 +155,9 @@ main(int argc, char **argv)
                 }
                 while (eRunState == RESTART);
                 DRMReceiver.CloseSoundInterfaces();
+#ifndef _WIN32
+                pcmFdGuard.Close();
+#endif
 #ifdef USE_CONSOLEIO
                 CConsoleIO::Leave();
 #endif
