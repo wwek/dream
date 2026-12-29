@@ -360,7 +360,15 @@ void CTextMessageDecoder::Decode(CVector<_BINARY>& pData)
 
                 /* Check length of text message */
                 if (biLastFlag == 1)
+                {
                     iNumSegments = bySegmentID + 1;
+
+                    /* A new message may have fewer segments than the previous
+                       one. Discard the stale ones so they are not appended to
+                       the new text (caused trailing garbage like "??北"). */
+                    for (int k = iNumSegments; k < MAX_NUM_SEG_TEXT_MESSAGE; k++)
+                        Segment[k].bIsOK = false;
+                }
 
                 /* Set text to display */
                 SetText();
@@ -440,6 +448,7 @@ void CTextMessageDecoder::Init(string* pstrNewPText)
     pstrText = pstrNewPText;
     biOldToggleBit = 0;
     iBitCount = 0;
+    iNumSegments = 0;
 
     /* Init segments */
     ResetSegments();
@@ -471,7 +480,9 @@ void CTextMessageDecoder::SetText()
             /* Clear text */
             *pstrText = "";
 
-            for (i = 0; i < MAX_NUM_SEG_TEXT_MESSAGE; i++)
+            /* Only segments of the current message: segments left over
+               from a longer previous message must not be appended. */
+            for (i = 0; i < iNumSegments; i++)
             {
                 if (Segment[i].bIsOK)
                 {
@@ -534,7 +545,7 @@ void CTextMessageDecoder::ResetSegments()
 {
     //for (int i = 0; i < MAX_NUM_SEG_TEXT_MESSAGE; i++)
     //    Segment[i].bIsOK = false;
-    for(CTextMessSegment segment: Segment) segment.bIsOK = false;
+    for(CTextMessSegment& segment: Segment) segment.bIsOK = false;
 
     iNumSegments = 0;
 }
