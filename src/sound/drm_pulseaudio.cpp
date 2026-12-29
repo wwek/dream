@@ -33,6 +33,7 @@
 #include <vector>
 #include <iostream>
 #include "drm_pulseaudio.h"
+#include "../GlobalDefinitions.h"
 using namespace std;
 
 #ifndef PA_STREAM_ADJUST_LATENCY
@@ -72,9 +73,10 @@ using namespace std;
 # define STDIN_STDOUT_DEVICE_NAME "-"
 static int StdoutWrite(const char *buf, size_t count)
 {
+    const int fd = (g_iDreamPcmFd >= 0) ? g_iDreamPcmFd : STDOUT_FILENO;
     ssize_t chunk;
     while (count > 0) {
-        chunk = write(STDOUT_FILENO, buf, count);
+        chunk = write(fd, buf, count);
         if (chunk <= 0)
             return 1;
         buf += chunk;
