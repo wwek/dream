@@ -774,7 +774,7 @@ CMOTDABDec::UpdateMediaSnapshot(CMOTObject &Obj)
 
 	CMediaSnapshot Snap;
 	Snap.bValid = true;
-	Snap.uiSerial = ++g_uiMediaSerial;
+	Snap.bEpg = bEpg;
 	Snap.iContentType = Obj.iContentType;
 	Snap.iContentSubType = Obj.iContentSubType;
 	Snap.iUniqueBodyVersion = Obj.iUniqueBodyVersion;
@@ -787,10 +787,25 @@ CMOTDABDec::UpdateMediaSnapshot(CMOTObject &Obj)
 		reinterpret_cast < const unsigned char * >(&Obj.Body.vecData[0]);
 	Snap.vecData.assign(pData, pData + iSize);
 
+	/* ProcessDirectory() re-runs DeliverIfReady() for objects that are
+	   already in the carousel; do not queue or re-broadcast byte-identical
+	   content again. */
+	const CMediaSnapshot & Previous = bEpg ? EpgMedia : PictureMedia;
+	if (Previous.bValid && Previous.strName == Snap.strName &&
+	    Previous.vecData == Snap.vecData)
+		return;
+
+	Snap.uiSerial = ++g_uiMediaSerial;
 	if (bEpg)
 		EpgMedia = Snap;
 	else
 		PictureMedia = Snap;
+
+	/* Keep every distinct completed object so a burst of objects (several
+	   logo sizes, EIB + EHB) is delivered one per status tick in order. */
+	PendingMedia.push_back (Snap);
+	while (PendingMedia.size () > 32)
+		PendingMedia.pop_front ();
 }
 
 void

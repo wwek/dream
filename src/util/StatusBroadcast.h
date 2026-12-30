@@ -157,8 +157,6 @@ private:
 
     // Serial numbers of the last EPG / slideshow snapshots sent to clients.
     // A snapshot with a newer serial is pushed once as media_content.
-    unsigned long long      uiLastEpgSerial;
-    unsigned long long      uiLastSlideshowSerial;
 
     // Update interval in milliseconds (same as KiwiSDR GUI_CONTROL_UPDATE_TIME)
     static const int        UPDATE_INTERVAL_MS = 500;

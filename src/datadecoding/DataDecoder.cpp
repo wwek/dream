@@ -620,6 +620,32 @@ bool
 	return Epg.bValid || Picture.bValid;
 }
 
+bool
+	CDataDecoder::PopPendingMedia(CMOTDABDec::CMediaSnapshot & Snapshot)
+{
+	Snapshot = CMOTDABDec::CMediaSnapshot();
+
+	Lock();
+	int iBest = -1;
+	unsigned long long uiBestSerial = 0;
+	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+	{
+		if (!MOTObject[i].HasPendingMedia())
+			continue;
+		const unsigned long long uiSerial = MOTObject[i].PeekPendingMediaSerial();
+		if (iBest < 0 || uiSerial < uiBestSerial)
+		{
+			iBest = i;
+			uiBestSerial = uiSerial;
+		}
+	}
+	if (iBest >= 0)
+		MOTObject[iBest].PopPendingMedia(Snapshot);
+	Unlock();
+
+	return Snapshot.bValid;
+}
+
 void
 CDataDecoder::GetNews(const int iObjID, CNews & News)
 {

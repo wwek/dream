@@ -33,6 +33,7 @@
 #include "../util/Vector.h"
 #include "../util/CRC.h"
 #include <time.h>
+#include <deque>
 #include <map>
 #include <queue>
 #include <string>
@@ -584,10 +585,11 @@ class CMOTDABDec
        CDataDecoder (CModul::Mutex). */
     struct CMediaSnapshot
     {
-        CMediaSnapshot ():bValid(false), uiSerial(0), iContentType(0),
+        CMediaSnapshot ():bValid(false), bEpg(false), uiSerial(0), iContentType(0),
             iContentSubType(0), iUniqueBodyVersion(0), TransportID(-1) { }
 
         bool bValid;
+        bool bEpg;      /* true: EPG object, false: MOT picture / logo */
         unsigned long long uiSerial;  /* increases with every delivery (process wide) */
         int iContentType;
         int iContentSubType;
@@ -605,10 +607,28 @@ class CMOTDABDec
         Picture = PictureMedia;
     }
 
+    /* Completed media objects waiting to be sent to the status clients.
+       Several objects may complete in one ProcessDirectory() pass; a single
+       "latest snapshot" would silently drop all but the last one. */
+    bool HasPendingMedia () const { return !PendingMedia.empty (); }
+    unsigned long long PeekPendingMediaSerial () const
+    {
+        return PendingMedia.empty () ? 0 : PendingMedia.front ().uiSerial;
+    }
+    bool PopPendingMedia (CMediaSnapshot & Out)
+    {
+        if (PendingMedia.empty ())
+            return false;
+        Out = PendingMedia.front ();
+        PendingMedia.pop_front ();
+        return true;
+    }
+
     void ResetMediaSnapshots ()
     {
         EpgMedia = CMediaSnapshot ();
         PictureMedia = CMediaSnapshot ();
+        PendingMedia.clear ();
     }
 
     /* push from lower level */
@@ -627,6 +647,7 @@ class CMOTDABDec
     /* Snapshots of the latest EPG / image MOT objects */
     CMediaSnapshot EpgMedia;
     CMediaSnapshot PictureMedia;
+    std::deque < CMediaSnapshot > PendingMedia;
 
     /* These fields are the in-progress carousel objects */
     enum

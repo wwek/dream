@@ -79,6 +79,9 @@ class CDataDecoder:public CReceiverModul < _BINARY, _BINARY >
        all packet IDs (see CMOTDABDec::CMediaSnapshot). */
     bool GetMediaSnapshots (CMOTDABDec::CMediaSnapshot & Epg,
                             CMOTDABDec::CMediaSnapshot & Picture);
+    /* Pop the oldest completed MOT media object not yet sent to the status
+       broadcast (ordered by creation across packet IDs). */
+    bool PopPendingMedia (CMOTDABDec::CMediaSnapshot & Snapshot);
     void GetNews (const int iObjID, CNews & News);
     EAppType GetAppType ()
     {

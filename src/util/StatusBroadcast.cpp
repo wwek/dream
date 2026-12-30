@@ -56,8 +56,6 @@ CStatusBroadcast::CStatusBroadcast()
     , strSocketPath("")
     , iServerFd(-1)
     , bRunning(false)
-    , uiLastEpgSerial(0)
-    , uiLastSlideshowSerial(0)
 {
 }
 
@@ -678,39 +676,44 @@ std::string CStatusBroadcast::CollectStatusJSON()
 
             const time_t tNow = time(nullptr);
 
-            if (Epg.bValid && Epg.uiSerial != uiLastEpgSerial)
+            /* Drain one completed MOT object per status tick. Distinct
+               objects are queued in completion order, so several logo sizes
+               (or EIB + EHB) that complete in the same directory pass are
+               all delivered instead of only the last snapshot. */
+            CMOTDABDec::CMediaSnapshot Next;
+            while (pDataDecoder->PopPendingMedia(Next))
             {
-                uiLastEpgSerial = Epg.uiSerial;
-                mediaContentJson << "\"program_guide\":{";
-                mediaContentJson << "\"timestamp\":" << tNow;
-                mediaContentJson << ",\"name\":\"" << JsonEscape(Epg.strName) << "\"";
-                mediaContentJson << ",\"description\":\"" << JsonEscape(Epg.strContentDescription) << "\"";
-                mediaContentJson << ",\"size\":" << Epg.vecData.size();
-                if (!Epg.vecData.empty())
-                    mediaContentJson << ",\"data\":\""
-                        << Base64Encode(&Epg.vecData[0], Epg.vecData.size()) << "\"";
-                mediaContentJson << "}";
-                bHasMediaContent = true;
-            }
-
-            if (Picture.bValid && Picture.uiSerial != uiLastSlideshowSerial)
-            {
-                uiLastSlideshowSerial = Picture.uiSerial;
-                if (bHasMediaContent)
-                    mediaContentJson << ",";
-                // MOT picture object (station logo / BWS carousel), not a
-                // MOT Slideshow application. Keep the payload key distinct
-                // so consumers never infer a slideshow service from it.
-                mediaContentJson << "\"logo\":{";
-                mediaContentJson << "\"timestamp\":" << tNow;
-                mediaContentJson << ",\"name\":\"" << JsonEscape(Picture.strName) << "\"";
-                mediaContentJson << ",\"mime\":\"" << JsonEscape(Picture.strMimeType) << "\"";
-                mediaContentJson << ",\"size\":" << Picture.vecData.size();
-                if (!Picture.vecData.empty())
-                    mediaContentJson << ",\"data\":\""
-                        << Base64Encode(&Picture.vecData[0], Picture.vecData.size()) << "\"";
-                mediaContentJson << "}";
-                bHasMediaContent = true;
+                if (Next.bEpg)
+                {
+                    mediaContentJson << "\"program_guide\":{";
+                    mediaContentJson << "\"timestamp\":" << tNow;
+                    mediaContentJson << ",\"name\":\"" << JsonEscape(Next.strName) << "\"";
+                    mediaContentJson << ",\"description\":\"" << JsonEscape(Next.strContentDescription) << "\"";
+                    mediaContentJson << ",\"size\":" << Next.vecData.size();
+                    if (!Next.vecData.empty())
+                        mediaContentJson << ",\"data\":\""
+                            << Base64Encode(&Next.vecData[0], Next.vecData.size()) << "\"";
+                    mediaContentJson << "}";
+                    bHasMediaContent = true;
+                    break;
+                }
+                else
+                {
+                    // MOT picture object (station logo / BWS carousel), not a
+                    // MOT Slideshow application. Keep the payload key distinct
+                    // so consumers never infer a slideshow service from it.
+                    mediaContentJson << "\"logo\":{";
+                    mediaContentJson << "\"timestamp\":" << tNow;
+                    mediaContentJson << ",\"name\":\"" << JsonEscape(Next.strName) << "\"";
+                    mediaContentJson << ",\"mime\":\"" << JsonEscape(Next.strMimeType) << "\"";
+                    mediaContentJson << ",\"size\":" << Next.vecData.size();
+                    if (!Next.vecData.empty())
+                        mediaContentJson << ",\"data\":\""
+                            << Base64Encode(&Next.vecData[0], Next.vecData.size()) << "\"";
+                    mediaContentJson << "}";
+                    bHasMediaContent = true;
+                    break;
+                }
             }
         }
     }
