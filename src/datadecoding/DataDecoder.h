@@ -74,7 +74,11 @@ class CDataDecoder:public CReceiverModul < _BINARY, _BINARY >
 
     bool GetMOTObject (CMOTObject & NewPic, const EAppType eAppTypeReq);
     bool GetMOTDirectory (CMOTDirectory & MOTDirectoryOut, const EAppType eAppTypeReq);
-	CMOTDABDec *getApplication(int iPacketID) { return (iPacketID>=0 && iPacketID<3)?&MOTObject[iPacketID]:nullptr; }
+	CMOTDABDec *getApplication(int iPacketID) { return (iPacketID>=0 && iPacketID<MAX_NUM_PACK_PER_STREAM)?&MOTObject[iPacketID]:nullptr; }
+    /* Thread-safe copy of the latest EPG / image MOT objects collected from
+       all packet IDs (see CMOTDABDec::CMediaSnapshot). */
+    bool GetMediaSnapshots (CMOTDABDec::CMediaSnapshot & Epg,
+                            CMOTDABDec::CMediaSnapshot & Picture);
     void GetNews (const int iObjID, CNews & News);
     EAppType GetAppType ()
     {

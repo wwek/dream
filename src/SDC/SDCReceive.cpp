@@ -696,23 +696,59 @@ bool CSDCReceive::DataEntityType5(CVector<_BINARY>* pbiData,
     if (DataParam.ePacketModInd == CDataParam::PM_SYNCHRON_STR_MODE)
     {
         /* Not used */
-        (*pbiData).Separate(iLengthOfBody * 8 - 8);
-    }
-    else if (DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP)
-    {
-        /* rfu */
-        (*pbiData).Separate(5);
-
-        /* User application identifier */
-        DataParam.iUserAppIdent = (*pbiData).Separate(11);
-
-        /* Data fields as required by DAB application specification, not used */
-        (*pbiData).Separate(iLengthOfBody * 8 - 32);
+        const int iRemainingBits = iLengthOfBody * 8 - 8;
+        if (iRemainingBits > 0)
+            (*pbiData).Separate(iRemainingBits);
     }
     else
     {
-        /* AppIdent */
-        DataParam.iUserAppIdent = (*pbiData).Separate(iLengthOfBody * 8 - 16);
+        /* 20 bits (short ID, stream ID, mode, data unit, packet ID, domain,
+           packet length) have been read; the entity carries
+           iLengthOfBody * 8 + 4 bits in total. Never ask Separate() for more
+           bits than the entity actually contains: for short entities this
+           would read past the body, for long ones the 32-bit shift would
+           overflow. */
+        const int iRemainingBits = iLengthOfBody * 8 - 16;
+
+        if (DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP)
+        {
+            if (iRemainingBits >= 16)
+            {
+                /* rfu */
+                (*pbiData).Separate(5);
+
+                /* User application identifier */
+                DataParam.iUserAppIdent = (*pbiData).Separate(11);
+
+                /* Data fields as required by DAB application specification, not used */
+                if (iRemainingBits > 16)
+                    (*pbiData).Separate(iRemainingBits - 16);
+            }
+            else
+            {
+                if (iRemainingBits > 0)
+                    (*pbiData).Separate(iRemainingBits);
+                DataParam.iUserAppIdent = 0;
+            }
+        }
+        else
+        {
+            /* Application identifier: 16 bits */
+            if (iRemainingBits >= 16)
+            {
+                DataParam.iUserAppIdent = (*pbiData).Separate(16);
+
+                /* Remaining application specific bits are not used */
+                if (iRemainingBits > 16)
+                    (*pbiData).Separate(iRemainingBits - 16);
+            }
+            else
+            {
+                if (iRemainingBits > 0)
+                    (*pbiData).Separate(iRemainingBits);
+                DataParam.iUserAppIdent = 0;
+            }
+        }
     }
 
     /* Set new parameters in global struct */

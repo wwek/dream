@@ -904,6 +904,36 @@ public:
     }
     void SetCurSelDataService(const int iNewService);
     int GetCurSelDataService() const {
+#ifndef QT_CORE_LIB
+        /* Console / OWRX builds have no GUI to select a data service, so
+           iCurSelDataService stays at its default 0 (usually an audio
+           service) and the data decoder is never fed. Fall back to a
+           packet-mode data service that carries an MSC stream, preferring
+           services signalled as EPG (DAB AppID 7) or MOT Slideshow (2). */
+        if (iCurSelDataService >= 0 &&
+            iCurSelDataService < (int) Service.size() &&
+            Service[iCurSelDataService].DataParam.iStreamID != STREAM_ID_NOT_USED)
+            return iCurSelDataService;
+
+        int iFirstData = -1;
+        const int iNumServices = (int) Service.size();
+        for (int i = 0; i < iNumServices; i++)
+        {
+            const CService& s = Service[i];
+            if (!s.IsActive() || s.eAudDataFlag != CService::SF_DATA)
+                continue;
+            if (s.DataParam.iStreamID == STREAM_ID_NOT_USED ||
+                s.DataParam.ePacketModInd != CDataParam::PM_PACKET_MODE)
+                continue;
+            if (s.DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+                (s.DataParam.iUserAppIdent == 7 || s.DataParam.iUserAppIdent == 2))
+                return i;
+            if (iFirstData < 0)
+                iFirstData = i;
+        }
+        if (iFirstData >= 0)
+            return iFirstData;
+#endif
         return iCurSelDataService;
     }
 

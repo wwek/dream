@@ -142,12 +142,23 @@ private:
     CDRMReceiver*           pDRMReceiver;
     std::string             strSocketPath;
     int                     iServerFd;
-    std::vector<int>        vecClientFds;
+
+    /* Connected clients. strPending holds the unsent tail of a previous
+       broadcast when a non-blocking send() could not write the whole line
+       at once (partial write / EAGAIN). */
+    struct CClient
+    {
+        int         fd;
+        std::string strPending;
+    };
+    std::vector<CClient>    vecClients;
     std::thread             broadcastThread;
     std::atomic<bool>       bRunning;
 
-    // Media content tracking (to avoid duplicate pushes)
-    std::map<std::string, int> mapLastPushedMedia;  // key: "type_transportID", value: iUniqueBodyVersion
+    // Serial numbers of the last EPG / slideshow snapshots sent to clients.
+    // A snapshot with a newer serial is pushed once as media_content.
+    unsigned long long      uiLastEpgSerial;
+    unsigned long long      uiLastSlideshowSerial;
 
     // Update interval in milliseconds (same as KiwiSDR GUI_CONTROL_UPDATE_TIME)
     static const int        UPDATE_INTERVAL_MS = 500;

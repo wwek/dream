@@ -35,6 +35,8 @@
 #include <time.h>
 #include <map>
 #include <queue>
+#include <string>
+#include <vector>
 #ifdef QT_CORE_LIB
 # include <QWaitCondition>
 # include <QMutex>
@@ -575,6 +577,40 @@ class CMOTDABDec
 
     bool NewObjectAvailable ();
 
+    /* Read-only snapshot of the latest complete media object of a given kind
+       (EPG / still image). It is filled in DeliverIfReady() on every MOT
+       object completion, independently of the Qt GUI queue, so it also works
+       in console / OWRX builds. Access is serialised by the owning
+       CDataDecoder (CModul::Mutex). */
+    struct CMediaSnapshot
+    {
+        CMediaSnapshot ():bValid(false), uiSerial(0), iContentType(0),
+            iContentSubType(0), iUniqueBodyVersion(0), TransportID(-1) { }
+
+        bool bValid;
+        unsigned long long uiSerial;  /* increases with every delivery (process wide) */
+        int iContentType;
+        int iContentSubType;
+        int iUniqueBodyVersion;
+        TTransportID TransportID;
+        std::string strName;
+        std::string strMimeType;
+        std::string strContentDescription;
+        std::vector < unsigned char > vecData;
+    };
+
+    void GetMediaSnapshots (CMediaSnapshot & Epg, CMediaSnapshot & Picture) const
+    {
+        Epg = EpgMedia;
+        Picture = PictureMedia;
+    }
+
+    void ResetMediaSnapshots ()
+    {
+        EpgMedia = CMediaSnapshot ();
+        PictureMedia = CMediaSnapshot ();
+    }
+
     /* push from lower level */
     void AddDataUnit (CVector < _BINARY > &vecbiNewData);
 
@@ -583,6 +619,14 @@ class CMOTDABDec
     void ProcessDirectory (CBitReassembler &MOTDir);
 
     void DeliverIfReady (TTransportID TransportID);
+
+    void UpdateMediaSnapshot (CMOTObject &Obj);
+    static bool IsEpgObject (CMOTObject &Obj);
+    static bool IsPictureObject (CMOTObject &Obj);
+
+    /* Snapshots of the latest EPG / image MOT objects */
+    CMediaSnapshot EpgMedia;
+    CMediaSnapshot PictureMedia;
 
     /* These fields are the in-progress carousel objects */
     enum

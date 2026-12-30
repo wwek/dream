@@ -591,7 +591,8 @@ CMOTDABEnc::Reset()
 \******************************************************************************/
 CMOTDABDec::CMOTDABDec():MOTmode (unknown), MOTHeaders(),
 MOTDirectoryEntity(), MOTDirComprEntity(),
-MOTDirectory(), MOTCarousel(), qiNewObjects()
+MOTDirectory(), MOTCarousel(), qiNewObjects(),
+EpgMedia(), PictureMedia()
 {
 	assert(qiNewObjects.empty());
 }
@@ -605,37 +606,198 @@ CMOTDABDec::NewObjectAvailable()
 void
 CMOTDABDec::GetNextObject(CMOTObject & NewMOTObject)
 {
-	TTransportID firstNew;
 #ifdef QT_CORE_LIB
 	guard.lock();
-	if(qiNewObjects.empty())
+	if (qiNewObjects.empty())
+		blocker.wait(&guard, 1000);
+	if (!qiNewObjects.empty())
 	{
-		if(blocker.wait(&guard, 1000))
-		{
-			if(!qiNewObjects.empty())
-			{
-				firstNew = qiNewObjects.front();
-				qiNewObjects.pop();
-			}
-		}
-	}
-	else
-	{
-		firstNew = qiNewObjects.front();
+		const TTransportID firstNew = qiNewObjects.front();
 		qiNewObjects.pop();
+		std::map < TTransportID, CMOTObject >::iterator it =
+			MOTCarousel.find(firstNew);
+		if (it != MOTCarousel.end())
+			NewMOTObject = it->second;
 	}
 	guard.unlock();
 #else
-	firstNew = qiNewObjects.front();
+	if (qiNewObjects.empty())
+		return;
+	const TTransportID firstNew = qiNewObjects.front();
 	qiNewObjects.pop();
+	std::map < TTransportID, CMOTObject >::iterator it =
+		MOTCarousel.find(firstNew);
+	if (it != MOTCarousel.end())
+		NewMOTObject = it->second;
 #endif
-	NewMOTObject = MOTCarousel[firstNew];
+}
+
+/* Serial used to order media objects across all CMOTDABDec instances. All
+   accesses happen under the owning CDataDecoder lock. */
+static unsigned long long g_uiMediaSerial = 0;
+
+static bool IsXmlRoot (const unsigned char *p, size_t n, const char *pszRoot)
+{
+	size_t i = 0;
+
+	/* skip optional UTF-8 BOM */
+	if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF)
+		i = 3;
+
+	/* skip leading white space */
+	while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n'))
+		i++;
+
+	/* skip an XML declaration, if present */
+	if (i + 5 <= n && p[i] == '<' && p[i + 1] == '?' &&
+	    (p[i + 2] == 'x' || p[i + 2] == 'X') &&
+	    (p[i + 3] == 'm' || p[i + 3] == 'M') &&
+	    (p[i + 4] == 'l' || p[i + 4] == 'L'))
+	{
+		size_t j = i + 5;
+		while (j + 1 < n && !(p[j] == '?' && p[j + 1] == '>'))
+			j++;
+		if (j + 1 >= n)
+			return false;
+		i = j + 2;
+		while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n'))
+			i++;
+	}
+
+	const size_t iRootLen = strlen(pszRoot);
+	if (i + iRootLen > n || memcmp(p + i, pszRoot, iRootLen) != 0)
+		return false;
+
+	/* the root element name must end here (otherwise e.g. <epgfoo>) */
+	if (i + iRootLen == n)
+		return true;
+	const unsigned char c = p[i + iRootLen];
+	return (c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n');
+}
+
+bool
+CMOTDABDec::IsEpgObject(CMOTObject &Obj)
+{
+	/* ETSI TS 102 371 EPG is carried as MOT content type 7 */
+	if (Obj.iContentType == 7)
+		return true;
+
+	/* Only fall back to content sniffing when no content type was signalled */
+	if (Obj.iContentType != 0)
+		return false;
+
+	const size_t n = Obj.Body.vecData.Size();
+	if (n < 2)
+		return false;
+	const unsigned char *p =
+		reinterpret_cast < const unsigned char * >(&Obj.Body.vecData[0]);
+
+	/* Binary TLV (TS 102 371): top-level tags 0x02 (<epg>) and 0x03
+	   (<serviceInformation>), followed by the length coded as 1 byte
+	   (< 0xFE), 0xFE + 2 bytes or 0xFF + 3 bytes. */
+	if (p[0] == 0x02 || p[0] == 0x03)
+	{
+		size_t iHdr = 2;
+		size_t iLen = 0;
+		if (p[1] < 0xFE)
+			iLen = p[1];
+		else if (p[1] == 0xFE)
+		{
+			if (n < 4)
+				return false;
+			iLen = ((size_t) p[2] << 8) | p[3];
+			iHdr = 4;
+		}
+		else
+		{
+			if (n < 5)
+				return false;
+			iLen = ((size_t) p[2] << 16) | ((size_t) p[3] << 8) | p[4];
+			iHdr = 5;
+		}
+		if (iLen > 0 && iHdr + iLen <= n)
+			return true;
+	}
+
+	/* Plain XML EPG: root element <epg> or <serviceInformation>. This
+	   explicitly excludes SVG / HTML / arbitrary XML documents. */
+	return IsXmlRoot(p, n, "<epg") || IsXmlRoot(p, n, "<serviceInformation");
+}
+
+bool
+CMOTDABDec::IsPictureObject(CMOTObject &Obj)
+{
+	/* MOT content type 2 is "image" */
+	if (Obj.iContentType == 2)
+		return true;
+
+	/* case-insensitive "image/" MIME type */
+	std::string strMime = Obj.strMimeType;
+	for (size_t i = 0; i < strMime.size(); i++)
+		strMime[i] = (char) tolower((unsigned char) strMime[i]);
+	if (strMime.compare(0, 6, "image/") == 0)
+		return true;
+
+	if (Obj.iContentType != 0)
+		return false;
+
+	const size_t n = Obj.Body.vecData.Size();
+	if (n < 4)
+		return false;
+	const unsigned char *p =
+		reinterpret_cast < const unsigned char * >(&Obj.Body.vecData[0]);
+	if (p[0] == 0xFF && p[1] == 0xD8)		/* JPEG */
+		return true;
+	if (p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G')	/* PNG */
+		return true;
+	if (p[0] == 'G' && p[1] == 'I' && p[2] == 'F' && p[3] == '8')	/* GIF */
+		return true;
+	return false;
+}
+
+void
+CMOTDABDec::UpdateMediaSnapshot(CMOTObject &Obj)
+{
+	const size_t iSize = Obj.Body.vecData.Size();
+	if (iSize == 0)
+		return;
+
+	const bool bEpg = IsEpgObject(Obj);
+	const bool bPicture = !bEpg && IsPictureObject(Obj);
+	if (!bEpg && !bPicture)
+		return;
+
+	/* Do not copy arbitrarily large payloads into the status snapshot */
+	const size_t iMaxSize = bEpg ? (512u * 1024u) : (1024u * 1024u);
+	if (iSize > iMaxSize)
+		return;
+
+	CMediaSnapshot Snap;
+	Snap.bValid = true;
+	Snap.uiSerial = ++g_uiMediaSerial;
+	Snap.iContentType = Obj.iContentType;
+	Snap.iContentSubType = Obj.iContentSubType;
+	Snap.iUniqueBodyVersion = Obj.iUniqueBodyVersion;
+	Snap.TransportID = Obj.TransportID;
+	Snap.strName = Obj.strName;
+	Snap.strMimeType = Obj.strMimeType;
+	Snap.strContentDescription = Obj.strContentDescription;
+
+	const unsigned char *pData =
+		reinterpret_cast < const unsigned char * >(&Obj.Body.vecData[0]);
+	Snap.vecData.assign(pData, pData + iSize);
+
+	if (bEpg)
+		EpgMedia = Snap;
+	else
+		PictureMedia = Snap;
 }
 
 void
 CMOTDABDec::DeliverIfReady(TTransportID TransportID)
 {
 	CMOTObject & o = MOTCarousel[TransportID];
+	o.TransportID = TransportID;
 	if ((!o.bComplete) && o.bHasHeader && o.Body.Ready())
 	{
 		o.bComplete = true;
@@ -645,6 +807,10 @@ CMOTDABDec::DeliverIfReady(TTransportID TransportID)
 				/* Can't unzip so change the filename */
 				o.strName = string(o.strName.c_str()) + ".gz";
 		}
+		/* Publish the completed object for the status snapshot. This is
+		   independent of the Qt GUI queue and therefore also works in
+		   console / OWRX builds. */
+		UpdateMediaSnapshot(o);
 		//cerr << o << endl;;
 		ostringstream ss; ss << o << endl;
 #ifdef QT_CORE_LIB
@@ -816,7 +982,9 @@ CMOTDABDec::AddDataUnit(CVector < _BINARY > &vecbiNewData)
 				/* if the header just got complete, see if the body is complete */
 				if (o.Ready())
 				{
-					MOTCarousel[TransportID].AddHeader(o.vecData);
+					CMOTObject & obj = MOTCarousel[TransportID];
+					obj.TransportID = TransportID;
+					obj.AddHeader(o.vecData);
 					DeliverIfReady(TransportID);
 				}
 			}
@@ -834,9 +1002,11 @@ CMOTDABDec::AddDataUnit(CVector < _BINARY > &vecbiNewData)
 				if (o == MOTCarousel.end())
 				{
 					/* we never saw this before */
-					MOTCarousel[TransportID].TransportID = TransportID;
+					(void) MOTCarousel[TransportID];
 					o = MOTCarousel.find(TransportID);
 				}
+				/* header and body can arrive in any order */
+				o->second.TransportID = TransportID;
 				/* is this an old object we have completed? */
 				if (o->second.bComplete == false)
 				{
@@ -1023,6 +1193,7 @@ CMOTDABDec::ProcessDirectory(CBitReassembler & MOTDir)
 	{
 		/* add each header to the carousel */
 		TTransportID tid = (TTransportID) MOTDir.vecData.Separate(16);
+		MOTCarousel[tid].TransportID = tid;
 		MOTCarousel[tid].AddHeader(MOTDir.vecData);
 		/* keep any bodies or body fragments previously received */
 		map < TTransportID, CByteReassembler >::iterator b = Body.find(tid);

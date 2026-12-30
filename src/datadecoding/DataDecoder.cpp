@@ -216,16 +216,15 @@ CDataDecoder::ProcessDataInternal(CParameter & Parameters)
 				/* Only DAB multimedia is supported */
 				//cout << "new data unit for packet id " << iPacketID << " apptype " << eAppType[iPacketID] << endl;
 
-				if(eAppType[iPacketID] == AT_NOT_SUP)
+				if (eAppType[iPacketID] == AT_NOT_SUP)
 				{
-					int iCurSelDataServ = Parameters.GetCurSelDataService();
-					// TODO int iCurDataStreamID = Parameters.Service[iCurSelDataServ].DataParam.iStreamID;
-					for (int i = 0; i <=3; i++)
+					const int iCurSelDataServ = Parameters.GetCurSelDataService();
+					if (iCurSelDataServ >= 0 &&
+						iCurSelDataServ < (int) Parameters.Service.size() &&
+						Parameters.Service[iCurSelDataServ].DataParam.iPacketID == iPacketID)
 					{
-						if(Parameters.Service[iCurSelDataServ].DataParam.iPacketID == iPacketID)
-						{
-							eAppType[iPacketID] = GetAppType(Parameters.Service[iCurSelDataServ].DataParam);
-						}
+						eAppType[iPacketID] =
+							GetAppType(Parameters.Service[iCurSelDataServ].DataParam);
 					}
 				}
 
@@ -344,6 +343,10 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 	/* Init error flag */
 	DoNotProcessData = false;
 
+	/* Drop the media snapshots of the previous station / frequency */
+	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+		MOTObject[i].ResetMediaSnapshots();
+
 	/* Get current selected data service */
 	iCurSelDataServ = Parameters.GetCurSelDataService();
 
@@ -437,14 +440,17 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 	iEPGPacketID = -1;
 
 	/* look for EPG */
-	for (int i = 0; i <= 3; i++)
+	for (int i = 0; i < (int) Parameters.Service.size(); i++)
 	{
 		if ((Parameters.Service[i].DataParam.eAppDomain ==
 			 CDataParam::AD_DAB_SPEC_APP)
-			&& (Parameters.Service[i].DataParam.iUserAppIdent == 7))
+			&& (Parameters.Service[i].DataParam.iUserAppIdent == DAB_AT_EPG))
 		{
+			const int iPacketID = Parameters.Service[i].DataParam.iPacketID;
+			if (iPacketID < 0 || iPacketID >= MAX_NUM_PACK_PER_STREAM)
+				continue;
 			iEPGService = i;
-			iEPGPacketID = Parameters.Service[i].DataParam.iPacketID;
+			iEPGPacketID = iPacketID;
 			eAppType[iEPGPacketID] = AT_EPG;
 			//cerr << "EPG packet id " << iEPGPacketID << endl;
 		}
@@ -496,6 +502,29 @@ bool
 	return bReturn;
 }
 
+bool
+	CDataDecoder::GetMediaSnapshots(CMOTDABDec::CMediaSnapshot & Epg,
+									CMOTDABDec::CMediaSnapshot & Picture)
+{
+	Epg = CMOTDABDec::CMediaSnapshot();
+	Picture = CMOTDABDec::CMediaSnapshot();
+
+	/* Serialise against ProcessDataInternal()/AddDataUnit() */
+	Lock();
+	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+	{
+		CMOTDABDec::CMediaSnapshot E, P;
+		MOTObject[i].GetMediaSnapshots(E, P);
+		if (E.bValid && (!Epg.bValid || E.uiSerial > Epg.uiSerial))
+			Epg = E;
+		if (P.bValid && (!Picture.bValid || P.uiSerial > Picture.uiSerial))
+			Picture = P;
+	}
+	Unlock();
+
+	return Epg.bValid || Picture.bValid;
+}
+
 void
 CDataDecoder::GetNews(const int iObjID, CNews & News)
 {
@@ -517,11 +546,10 @@ CDataDecoder::EAppType CDataDecoder::GetAppType(const CDataParam& DataParam)
 {
 	EAppType eAppType = AT_NOT_SUP;
 
-		/* Only DAB application supported */
+		/* DAB application domain: the 11-bit user application identifier
+		   selects the application type. */
 	if (DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP)
 	{
-		/* Get application identifier of current selected service, only
-		   used with DAB */
 		const int iDABUserAppIdent = DataParam.iUserAppIdent;
 
 		switch (iDABUserAppIdent)
@@ -563,6 +591,15 @@ CDataDecoder::EAppType CDataDecoder::GetAppType(const CDataParam& DataParam)
 			eAppType  = AT_EXPERIMENTAL;
 			break;
 		}
+	}
+	else if (DataParam.eAppDomain == CDataParam::AD_DRM_SPEC_APP)
+	{
+		/* DRM-specific data applications are carried in a MOT carousel as
+		   well. Decode them as generic MOT objects and classify the actual
+		   content (EPG, image, ...) from the MOT header / payload instead
+		   of interpreting DRM-domain application identifiers as FAC
+		   service descriptors. */
+		eAppType = AT_MOTSLIDESHOW;
 	}
 	return eAppType;
 }

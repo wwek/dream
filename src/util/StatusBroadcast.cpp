@@ -43,6 +43,7 @@
 #endif
 
 #include <cstring>
+#include <algorithm>
 #include <map>
 #include <cstdio>
 #include <ctime>
@@ -55,6 +56,8 @@ CStatusBroadcast::CStatusBroadcast()
     , strSocketPath("")
     , iServerFd(-1)
     , bRunning(false)
+    , uiLastEpgSerial(0)
+    , uiLastSlideshowSerial(0)
 {
 }
 
@@ -159,9 +162,9 @@ void CStatusBroadcast::Stop()
         broadcastThread.join();
 
     // Close all client connections
-    for (int fd : vecClientFds)
-        close(fd);
-    vecClientFds.clear();
+    for (const CClient& client : vecClients)
+        close(client.fd);
+    vecClients.clear();
 
     // Close server socket
     if (iServerFd >= 0)
@@ -222,9 +225,9 @@ void CStatusBroadcast::AcceptNewClients()
         int flags = fcntl(client_fd, F_GETFL, 0);
         fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
 
-        vecClientFds.push_back(client_fd);
+        vecClients.push_back(CClient{client_fd, std::string()});
         fprintf(stderr, "StatusBroadcast: Client connected (fd=%d, total=%zu)\n",
-                client_fd, vecClientFds.size());
+                client_fd, vecClients.size());
     }
 #endif
 }
@@ -233,25 +236,46 @@ void CStatusBroadcast::BroadcastToClients(const std::string& strJSON)
 {
 #ifndef _WIN32
     // Unix/Linux/macOS only
-    if (vecClientFds.empty())
+    if (vecClients.empty())
         return;
 
     // Add newline for line-based parsing
-    std::string message = strJSON + "\n";
-    const char* data = message.c_str();
-    size_t len = message.size();
+    const std::string message = strJSON + "\n";
 
-    // Broadcast to all clients
-    auto it = vecClientFds.begin();
-    while (it != vecClientFds.end())
+    // Broadcast to all clients. Client sockets are non-blocking, so send()
+    // may accept only part of the line or fail with EAGAIN; keep the unsent
+    // tail per client and retry on the next tick instead of dropping the line
+    // (which would desynchronise the newline-delimited JSON stream).
+    const size_t MAX_PENDING_BYTES = 8u * 1024u * 1024u;
+    auto it = vecClients.begin();
+    while (it != vecClients.end())
     {
-        ssize_t sent = send(*it, data, len, MSG_NOSIGNAL);
-        if (sent < 0)
+        it->strPending += message;
+
+        bool bFailed = false;
+        while (!it->strPending.empty())
         {
-            // Client disconnected or error
-            fprintf(stderr, "StatusBroadcast: Client disconnected (fd=%d)\n", *it);
-            close(*it);
-            it = vecClientFds.erase(it);
+            const ssize_t sent = send(it->fd, it->strPending.data(),
+                                      it->strPending.size(), MSG_NOSIGNAL);
+            if (sent > 0)
+            {
+                it->strPending.erase(0, static_cast<size_t>(sent));
+                continue;
+            }
+            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+                break;  /* socket buffer full, retry on next tick */
+            if (sent < 0 && errno == EINTR)
+                continue;
+            bFailed = true;
+            break;
+        }
+
+        if (bFailed || it->strPending.size() > MAX_PENDING_BYTES)
+        {
+            /* Client disconnected or is not draining its socket */
+            fprintf(stderr, "StatusBroadcast: Client disconnected (fd=%d)\n", it->fd);
+            close(it->fd);
+            it = vecClients.erase(it);
         }
         else
         {
@@ -267,6 +291,10 @@ std::string CStatusBroadcast::CollectStatusJSON()
         return "{}";
 
     CParameter& Parameters = *pDRMReceiver->GetParameters();
+
+    /* The receiver thread updates Parameters concurrently; take a consistent
+       snapshot for the whole JSON document. */
+    Parameters.Lock();
 
     // Quick snapshot of all status values
     // Reference: KiwiSDR ConsoleIO.cpp:156-296
@@ -587,7 +615,7 @@ std::string CStatusBroadcast::CollectStatusJSON()
         json << "]";
     }
 
-    // Media availability detection (Program Guide, Journaline, Slideshow)
+    // Media availability and payloads
     json << ",\"media\":{";
 
     // Get DataDecoder instance
@@ -599,135 +627,72 @@ std::string CStatusBroadcast::CollectStatusJSON()
     bool bHasMediaContent = false;
     std::ostringstream mediaContentJson;
 
-    if (pDataDecoder != nullptr)
+    /* Media flags and payloads are only meaningful while the receiver is
+       synchronised; without signal nothing is reported. */
+    if (signal)
     {
-        // UNIFIED SERVICE PROCESSING: Single-pass iteration for both detection and extraction
-        // ✅ Reads directly from Parameters.Service[] (works regardless of DataDecoder state)
-        // ✅ Does not depend on eAppType[] which may not be initialized for all PacketIDs
-        // ✅ Compatible with both Qt GUI (user-selected services) and CLI mode (all services)
-        // ✅ Optimized: Single loop instead of two separate phases
-
-        // 🛡️ SAFETY: Validate Service vector size before iteration
-        int iMaxServices = std::min(static_cast<int>(Parameters.Service.size()), MAX_NUM_SERVICES);
-
+        // Journaline is only exposed as a signalling flag. Evaluate it from
+        // real packet-mode data services only (synchronous streams may carry
+        // stale DataParam fields). EPG, Slideshow and Journaline are DAB
+        // specification applications (DAB_AT_EPG=7, DAB_AT_MOTSLIDESHOW=2,
+        // DAB_AT_JOURNALINE=0x44A); the 5-bit FAC iServiceDescr values are
+        // not application identifiers and are never used here.
+        const int iMaxServices = std::min(static_cast<int>(Parameters.Service.size()), MAX_NUM_SERVICES);
         for (int iServiceId = 0; iServiceId < iMaxServices; iServiceId++)
         {
-            CService service = Parameters.Service[iServiceId];
+            const CService& service = Parameters.Service[iServiceId];
+            if (!service.IsActive() || service.eAudDataFlag != CService::SF_DATA)
+                continue;
+            if (service.DataParam.ePacketModInd != CDataParam::PM_PACKET_MODE)
+                continue;
+            if (service.DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+                service.DataParam.iUserAppIdent == DAB_AT_JOURNALINE)
+                bHasJournaline = true;
+        }
 
-            // Only process active data services
-            if (service.IsActive() && service.eAudDataFlag == CService::SF_DATA)
+        // EPG and slideshow availability come from the MOT objects that were
+        // actually received (snapshots published by the data decoder). No
+        // destructive access of the decoder's consumer queue is involved.
+        if (pDataDecoder != nullptr)
+        {
+            CMOTDABDec::CMediaSnapshot Epg, Picture;
+            pDataDecoder->GetMediaSnapshots(Epg, Picture);
+
+            bHasProgramGuide = Epg.bValid;
+            bHasSlideshow = Picture.bValid;
+
+            const time_t tNow = time(nullptr);
+
+            if (Epg.bValid && Epg.uiSerial != uiLastEpgSerial)
             {
-                int iPacketID = service.DataParam.iPacketID;
-                int iUserAppIdent = service.DataParam.iUserAppIdent;
+                uiLastEpgSerial = Epg.uiSerial;
+                mediaContentJson << "\"program_guide\":{";
+                mediaContentJson << "\"timestamp\":" << tNow;
+                mediaContentJson << ",\"name\":\"" << JsonEscape(Epg.strName) << "\"";
+                mediaContentJson << ",\"description\":\"" << JsonEscape(Epg.strContentDescription) << "\"";
+                mediaContentJson << ",\"size\":" << Epg.vecData.size();
+                if (!Epg.vecData.empty())
+                    mediaContentJson << ",\"data\":\""
+                        << Base64Encode(&Epg.vecData[0], Epg.vecData.size()) << "\"";
+                mediaContentJson << "}";
+                bHasMediaContent = true;
+            }
 
-                // 🛡️ SAFETY: Validate PacketID boundary (0-3)
-                if (iPacketID < 0 || iPacketID >= MAX_NUM_PACK_PER_STREAM)
-                {
-                    continue;  // Skip invalid PacketID to prevent array access violations
-                }
-
-                // STEP 1: Mark service as available (always runs, even if no new content)
-                switch (iUserAppIdent)
-                {
-                    case DAB_AT_EPG:
-                        bHasProgramGuide = true;
-                        break;
-                    case DAB_AT_JOURNALINE:
-                        bHasJournaline = true;
-                        break;
-                    case DAB_AT_MOTSLIDESHOW:
-                        bHasSlideshow = true;
-                        break;
-                    default:
-                        break;
-                }
-
-                // STEP 2: Try to extract new content (only if MOT decoder exists and has data)
-                // ⚠️ pMOTApp may be null if DataDecoder hasn't initialized this PacketID yet
-                CMOTDABDec* pMOTApp = pDataDecoder->getApplication(iPacketID);
-
-                if (pMOTApp != nullptr && pMOTApp->NewObjectAvailable())
-                {
-                    // Extract new object from queue (EVENT-DRIVEN: only when available)
-                    CMOTObject NewObj;
-                    pMOTApp->GetNextObject(NewObj);
-
-                    // Generate unique key for tracking: "appType_transportID"
-                    std::ostringstream keyStream;
-                    keyStream << iUserAppIdent << "_" << NewObj.TransportID;
-                    std::string strMediaKey = keyStream.str();
-
-                    // Check if this is truly new content (compare with last pushed version)
-                    time_t currentObjTime = time(nullptr);  // Use current time as timestamp
-                    bool bIsNewContent = false;
-
-                    auto it = mapLastPushedMedia.find(strMediaKey);
-                    if (it == mapLastPushedMedia.end() || NewObj.iUniqueBodyVersion != it->second)
-                    {
-                        bIsNewContent = true;
-                        mapLastPushedMedia[strMediaKey] = NewObj.iUniqueBodyVersion;  // Store version instead of timestamp
-                    }
-
-                    // Extract content based on application type
-                    switch (iUserAppIdent)
-                    {
-                    case DAB_AT_EPG:
-                        // Extract EPG content if new
-                        if (bIsNewContent && NewObj.Body.vecData.Size() > 0)
-                        {
-                            // 🛡️ SAFETY: Validate data pointer before accessing vecData[0]
-                            const unsigned char* pData = reinterpret_cast<const unsigned char*>(&NewObj.Body.vecData[0]);
-                            if (pData != nullptr)
-                            {
-                                if (bHasMediaContent) mediaContentJson << ",";
-                                mediaContentJson << "\"program_guide\":{";
-                                mediaContentJson << "\"timestamp\":" << currentObjTime;
-                                mediaContentJson << ",\"name\":\"" << JsonEscape(NewObj.strName) << "\"";
-                                mediaContentJson << ",\"description\":\"" << JsonEscape(NewObj.strContentDescription) << "\"";
-                                mediaContentJson << ",\"size\":" << NewObj.Body.vecData.Size();
-                                // Base64 encode body data
-                                std::string base64Data = Base64Encode(pData, NewObj.Body.vecData.Size());
-                                mediaContentJson << ",\"data\":\"" << base64Data << "\"";
-                                mediaContentJson << "}";
-                                bHasMediaContent = true;
-                            }
-                        }
-                        break;
-
-                    case DAB_AT_JOURNALINE:
-                        // Journaline uses different handling via GetNews()
-                        // Note: Journaline doesn't use MOT NewObjectAvailable() mechanism
-                        // Extracting full Journaline tree is too complex for real-time broadcast
-                        // Flag is set in Phase 1, no content extraction needed here
-                        break;
-
-                    case DAB_AT_MOTSLIDESHOW:
-                        // Extract Slideshow image if new (flag already set in Phase 1)
-                        if (bIsNewContent && NewObj.Body.vecData.Size() > 0)
-                        {
-                            // 🛡️ SAFETY: Validate data pointer before accessing vecData[0]
-                            const unsigned char* pData = reinterpret_cast<const unsigned char*>(&NewObj.Body.vecData[0]);
-                            if (pData != nullptr)
-                            {
-                                if (bHasMediaContent) mediaContentJson << ",";
-                                mediaContentJson << "\"slideshow\":{";
-                                mediaContentJson << "\"timestamp\":" << currentObjTime;
-                                mediaContentJson << ",\"name\":\"" << JsonEscape(NewObj.strName) << "\"";
-                                mediaContentJson << ",\"mime\":\"" << JsonEscape(NewObj.strMimeType) << "\"";
-                                mediaContentJson << ",\"size\":" << NewObj.Body.vecData.Size();
-                                // Base64 encode image data
-                                std::string base64Data = Base64Encode(pData, NewObj.Body.vecData.Size());
-                                mediaContentJson << ",\"data\":\"" << base64Data << "\"";
-                                mediaContentJson << "}";
-                                bHasMediaContent = true;
-                            }
-                        }
-                        break;
-
-                    default:
-                        break;
-                    }
-                }
+            if (Picture.bValid && Picture.uiSerial != uiLastSlideshowSerial)
+            {
+                uiLastSlideshowSerial = Picture.uiSerial;
+                if (bHasMediaContent)
+                    mediaContentJson << ",";
+                mediaContentJson << "\"slideshow\":{";
+                mediaContentJson << "\"timestamp\":" << tNow;
+                mediaContentJson << ",\"name\":\"" << JsonEscape(Picture.strName) << "\"";
+                mediaContentJson << ",\"mime\":\"" << JsonEscape(Picture.strMimeType) << "\"";
+                mediaContentJson << ",\"size\":" << Picture.vecData.size();
+                if (!Picture.vecData.empty())
+                    mediaContentJson << ",\"data\":\""
+                        << Base64Encode(&Picture.vecData[0], Picture.vecData.size()) << "\"";
+                mediaContentJson << "}";
+                bHasMediaContent = true;
             }
         }
     }
@@ -744,6 +709,8 @@ std::string CStatusBroadcast::CollectStatusJSON()
     }
 
     json << "}";
+
+    Parameters.Unlock();
 
     return json.str();
 }
@@ -801,21 +768,79 @@ std::string CStatusBroadcast::Base64Encode(const unsigned char* data, size_t len
 std::string CStatusBroadcast::JsonEscape(const std::string& str)
 {
     std::ostringstream o;
-    for (auto c : str) {
-        switch (c) {
+    const size_t n = str.size();
+    size_t i = 0;
+    while (i < n)
+    {
+        const unsigned char c = static_cast<unsigned char>(str[i]);
+
+        if (c < 0x80)
+        {
+            switch (c)
+            {
             case '"':  o << "\\\""; break;
             case '\\': o << "\\\\"; break;
-            case '\b': o << "\\b"; break;
-            case '\f': o << "\\f"; break;
-            case '\n': o << "\\n"; break;
-            case '\r': o << "\\r"; break;
-            case '\t': o << "\\t"; break;
+            case '\b': o << "\\b";  break;
+            case '\f': o << "\\f";  break;
+            case '\n': o << "\\n";  break;
+            case '\r': o << "\\r";  break;
+            case '\t': o << "\\t";  break;
             default:
-                if ('\x00' <= c && c <= '\x1f') {
-                    o << "\\u" << std::hex << std::setw(4) << std::setfill('0') << (int)c;
-                } else {
-                    o << c;
+                if (c < 0x20)
+                    o << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+                      << static_cast<unsigned int>(c) << std::dec;
+                else
+                    o << static_cast<char>(c);
+                break;
+            }
+            i++;
+            continue;
+        }
+
+        /* Validate the UTF-8 multi-byte sequence. Invalid bytes (e.g. EBU
+           Latin-1 characters in DRM text messages) are emitted as \u00XX so
+           the resulting JSON is always valid UTF-8. */
+        size_t len = 0;
+        if ((c & 0xE0) == 0xC0)      len = 2;
+        else if ((c & 0xF0) == 0xE0) len = 3;
+        else if ((c & 0xF8) == 0xF0) len = 4;
+
+        bool bValid = (len != 0 && i + len <= n);
+        unsigned int cp = 0;
+        if (bValid)
+        {
+            cp = (len == 2) ? (c & 0x1F) : (len == 3) ? (c & 0x0F) : (c & 0x07);
+            for (size_t k = 1; k < len; k++)
+            {
+                const unsigned char cc = static_cast<unsigned char>(str[i + k]);
+                if ((cc & 0xC0) != 0x80)
+                {
+                    bValid = false;
+                    break;
                 }
+                cp = (cp << 6) | (cc & 0x3F);
+            }
+        }
+        if (bValid)
+        {
+            if ((len == 2 && cp < 0x80) ||
+                (len == 3 && cp < 0x800) ||
+                (len == 3 && cp >= 0xD800 && cp <= 0xDFFF) ||
+                (len == 4 && cp < 0x10000) ||
+                (len == 4 && cp > 0x10FFFF))
+                bValid = false;
+        }
+
+        if (bValid)
+        {
+            o.write(str.data() + i, static_cast<std::streamsize>(len));
+            i += len;
+        }
+        else
+        {
+            o << "\\u" << std::hex << std::setw(4) << std::setfill('0')
+              << static_cast<unsigned int>(c) << std::dec;
+            i++;
         }
     }
     return o.str();
@@ -852,37 +877,8 @@ _REAL CStatusBroadcast::GetBandwidthKHz(int iBandwidthIndex)
 
 std::string CStatusBroadcast::EscapeJSON(const std::string& str)
 {
-    // Escape special characters for JSON string
-    // Preserve UTF-8 multi-byte sequences (for non-ASCII labels)
-    std::ostringstream escaped;
-    for (unsigned char c : str)
-    {
-        switch (c)
-        {
-        case '"':  escaped << "\\\""; break;
-        case '\\': escaped << "\\\\"; break;
-        case '\b': escaped << "\\b";  break;
-        case '\f': escaped << "\\f";  break;
-        case '\n': escaped << "\\n";  break;
-        case '\r': escaped << "\\r";  break;
-        case '\t': escaped << "\\t";  break;
-        default:
-            // Only escape control characters (0x00-0x1F)
-            // Preserve UTF-8 multi-byte sequences (0x80-0xFF)
-            if (c < 0x20)
-            {
-                // Escape control characters
-                escaped << "\\u" << std::hex << std::setw(4) << std::setfill('0') << (int)c;
-            }
-            else
-            {
-                // Preserve all other bytes (including UTF-8 sequences)
-                escaped << c;
-            }
-            break;
-        }
-    }
-    return escaped.str();
+    /* Single shared implementation (see JsonEscape) */
+    return JsonEscape(str);
 }
 
 std::string CStatusBroadcast::CreateSocketPath()
