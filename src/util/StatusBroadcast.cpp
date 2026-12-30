@@ -650,16 +650,31 @@ std::string CStatusBroadcast::CollectStatusJSON()
                 bHasJournaline = true;
         }
 
-        // EPG and slideshow availability come from the MOT objects that were
+        // Packet-mode applications registered from SDC type 5 entities are
+        // attached to the audio service stream and never appear in
+        // Parameters.Service[] as SF_DATA services. Ask the decoder for the
+        // application set it actually initialised (Journaline on CNR-1 6030
+        // kHz is such an application).
+        if (pDataDecoder != nullptr)
+            bHasJournaline = bHasJournaline ||
+                pDataDecoder->HasApplication(CDataDecoder::AT_JOURNALINE);
+
+        // Program guide availability comes from the SDC application set
+        // (available right after synchronisation) or from EPG MOT objects
         // actually received (snapshots published by the data decoder). No
         // destructive access of the decoder's consumer queue is involved.
+        // Slideshow is a signalled application, not "any picture object":
+        // station logos travel in the EPG / Broadcast Website carousel and
+        // must not light the Slideshow indicator (DecDRM reports no
+        // slideshow service for CNR-1 6030 kHz).
         if (pDataDecoder != nullptr)
         {
             CMOTDABDec::CMediaSnapshot Epg, Picture;
             pDataDecoder->GetMediaSnapshots(Epg, Picture);
 
-            bHasProgramGuide = Epg.bValid;
-            bHasSlideshow = Picture.bValid;
+            bHasProgramGuide = Epg.bValid ||
+                pDataDecoder->HasEpgApplication();
+            bHasSlideshow = pDataDecoder->IsSlideshowApplication();
 
             const time_t tNow = time(nullptr);
 
@@ -683,7 +698,10 @@ std::string CStatusBroadcast::CollectStatusJSON()
                 uiLastSlideshowSerial = Picture.uiSerial;
                 if (bHasMediaContent)
                     mediaContentJson << ",";
-                mediaContentJson << "\"slideshow\":{";
+                // MOT picture object (station logo / BWS carousel), not a
+                // MOT Slideshow application. Keep the payload key distinct
+                // so consumers never infer a slideshow service from it.
+                mediaContentJson << "\"logo\":{";
                 mediaContentJson << "\"timestamp\":" << tNow;
                 mediaContentJson << ",\"name\":\"" << JsonEscape(Picture.strName) << "\"";
                 mediaContentJson << ",\"mime\":\"" << JsonEscape(Picture.strMimeType) << "\"";

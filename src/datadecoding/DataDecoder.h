@@ -90,6 +90,28 @@ class CDataDecoder:public CReceiverModul < _BINARY, _BINARY >
             return eAppType[iPacketID];
         return AT_NOT_SUP;
     }
+    /* True only when the SDC type 5 application set contains a real MOT
+       Slideshow application (DAB AppID 2 / DRM AppID 4, ETSI TS 101 968).
+       MOT picture objects on their own (station logos carried in an EPG /
+       Broadcast Website carousel) do NOT constitute a slideshow service. */
+    bool IsSlideshowApplication() const { return bSlideshowApp; }
+    /* True as soon as the SDC type 5 application set contains an EPG
+       data application (DAB AppID 7, or the 0x5E0 / 1504 MOT Broadcast
+       Website / EPG logo carousel used by CNR-1 6030 kHz). Signalling
+       only: no complete MOT object is required, so the Guide indicator
+       can light right after synchronisation. */
+    bool HasEpgApplication() const { return bEpgApp; }
+    /* True when a packet-mode application of the given type is registered for
+       any packet ID. SDC type 5 applications attached to an audio service are
+       not represented in Parameters.Service[], so they are invisible to a
+       service-table based check (e.g. CNR-1 Journaline on 6030 kHz). */
+    bool HasApplication(EAppType eType) const
+    {
+        for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+            if (eAppType[i] == eType)
+                return true;
+        return false;
+    }
 
   protected:
     class CDataUnit
@@ -123,6 +145,15 @@ class CDataDecoder:public CReceiverModul < _BINARY, _BINARY >
     uint32_t iOldJournalineServiceID;
 
     EAppType eAppType[MAX_NUM_PACK_PER_STREAM];
+    bool bSlideshowApp;
+    bool bEpgApp;
+
+    /* Signature of the SDC application configuration that the packet / MOT
+       state machine was initialised for. Repeated SDC blocks with the same
+       configuration must not reset long MOT data units. */
+    bool bInitConfigValid;
+    bool bLastInitOK;
+    std::string strInitConfig;
 
     virtual void InitInternal (CParameter & Parameters);
     virtual void ProcessDataInternal (CParameter & Parameters);

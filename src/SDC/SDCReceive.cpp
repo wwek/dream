@@ -103,6 +103,12 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
     if (permissive || CRCObject.CheckCRC((*pbiData).Separate(16)))
     {
         /* CRC-check successful, extract data from SDC-stream --------------- */
+        /* Keep the type 5 application list across SDC blocks. Clearing it
+           here opens a window in which the data decoder (running on another
+           thread) is reinitialised with an empty application set and loses
+           the EPG packet ID. AddDataApplication() refreshes entries by
+           (short ID, stream ID, packet ID, domain, user application id);
+           InitsForAllModules() clears the list on a real reconfiguration. */
         int			iLengthOfBody;
         bool	bError = false;
 
@@ -196,6 +202,40 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
             /* Count number of bits consumed (7 for length, 1 for version flag,
                4 for type = 12 plus actual entitiy body data) */
             iBitsConsumed += 12 + iNumBitsEntity;
+        }
+
+        /* Apply one stable DataParam for the packet-mode data service.
+           Broadcasters such as CNR_1 attach several type 5 applications to the
+           same audio service / MSC stream; all of them are kept in
+           DataApplications and decoded by their packet ID. Choosing the
+           smallest (short ID, packet ID) keeps Service::DataParam constant
+           across SDC blocks, so SetDataParam() does not trigger
+           InitsForDataParam() (and therefore does not reset the MOT decoder)
+           on every SDC update. */
+        if (!bError)
+        {
+            Parameter.Lock();
+            const std::vector<CParameter::SDataApplication> Apps =
+                Parameter.GetDataApplications();
+            size_t iBest = 0;
+            bool bFound = false;
+            for (size_t i = 0; i < Apps.size(); i++)
+            {
+                if (Apps[i].DataParam.ePacketModInd != CDataParam::PM_PACKET_MODE ||
+                    Apps[i].DataParam.iStreamID == STREAM_ID_NOT_USED)
+                    continue;
+                if (!bFound ||
+                    Apps[i].iShortID < Apps[iBest].iShortID ||
+                    (Apps[i].iShortID == Apps[iBest].iShortID &&
+                     Apps[i].DataParam.iPacketID < Apps[iBest].DataParam.iPacketID))
+                {
+                    iBest = i;
+                    bFound = true;
+                }
+            }
+            if (bFound)
+                Parameter.SetDataParam(Apps[iBest].iShortID, Apps[iBest].DataParam);
+            Parameter.Unlock();
         }
 
         /* If error was detected, return proper error code */
@@ -751,9 +791,13 @@ bool CSDCReceive::DataEntityType5(CVector<_BINARY>* pbiData,
         }
     }
 
-    /* Set new parameters in global struct */
+    /* Keep this application alongside any other type 5 application carried
+       on the same service / stream. The single SetDataParam() call is done
+       once per SDC block by SDCParam() below: changing Service::DataParam for
+       every entity would reinitialise the data decoder and destroy MOT data
+       units that span several frames. */
     Parameter.Lock();
-    Parameter.SetDataParam(iTempShortID, DataParam);
+    Parameter.AddDataApplication(iTempShortID, DataParam);
     Parameter.Unlock();
 
     return false;

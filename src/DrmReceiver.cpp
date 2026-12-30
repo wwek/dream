@@ -1064,6 +1064,11 @@ void CDRMReceiver::updatePosition()
 void
 CDRMReceiver::InitsForAllModules()
 {
+    /* Full reconfiguration / retune: forget applications of the old station */
+    Parameters.Lock();
+    Parameters.ClearDataApplications();
+    Parameters.Unlock();
+
     if (downstreamRSCI.GetOutEnabled())
     {
         Parameters.bMeasureDelay = true;

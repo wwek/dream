@@ -31,11 +31,15 @@
 #include "Journaline.h"
 #include "Experiment.h"
 #include <iostream>
+#include <sstream>
 
 CDataDecoder::CDataDecoder ():iServPacketID (0), DoNotProcessData (true),
 	Journaline(*new CJournaline()),
 	Experiment(*new CExperiment()),
-	iOldJournalineServiceID (0)
+	iOldJournalineServiceID (0),
+	bSlideshowApp(false),
+	bEpgApp(false),
+	bInitConfigValid(false), bLastInitOK(false)
 {
 		for(size_t i=0; i<MAX_NUM_PACK_PER_STREAM; i++)
 			eAppType[i] = AT_NOT_SUP;
@@ -343,10 +347,6 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 	/* Init error flag */
 	DoNotProcessData = false;
 
-	/* Drop the media snapshots of the previous station / frequency */
-	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
-		MOTObject[i].ResetMediaSnapshots();
-
 	/* Get current selected data service */
 	iCurSelDataServ = Parameters.GetCurSelDataService();
 
@@ -362,21 +362,115 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 	iServPacketID =
 		Parameters.Service[iCurSelDataServ].DataParam.iPacketID;
 
+	/* Register every packet-mode application announced by SDC entity type 5.
+	   Broadcasters such as CNR1 attach EPG, Journaline and MOT Broadcast
+	   Website to an audio service's MSC stream while FAC reports 0 data
+	   services; keeping all of them by packet ID lets the MOT decoder see the
+	   EPG and logo files. */
+	Parameters.Lock();
+	const std::vector<CParameter::SDataApplication> Apps =
+		Parameters.GetDataApplications();
+	Parameters.Unlock();
+
+	/* The SDC is a carousel: every successful block clears and refills the
+	   application list, and the receiver may call this init routine while a
+	   MOT data unit spanning several frames is being assembled. Build a
+	   signature of everything that affects packet decoding and keep the
+	   existing state machine when nothing changed. */
+	std::ostringstream cfg;
+	cfg << iCurSelDataServ << ':' << iCurDataStreamID << ':'
+	    << iTotalNumInputBytes << ':' << iServPacketID << ':'
+	    << Parameters.Service[iCurSelDataServ].DataParam.iPacketLen;
+	for (size_t i = 0; i < Apps.size(); i++)
+	{
+		const CDataParam& p = Apps[i].DataParam;
+		cfg << '|' << Apps[i].iShortID << ',' << p.iStreamID << ','
+		    << p.iPacketID << ',' << (int) p.eAppDomain << ','
+		    << p.iUserAppIdent << ',' << p.iPacketLen << ','
+		    << (int) p.ePacketModInd;
+	}
+	const std::string strConfig = cfg.str();
+
+	if (bInitConfigValid)
+	{
+		/* An empty list is a transient window between ClearDataApplications()
+		   and the type 5 entities of the current SDC block; do not tear down
+		   a working decoder for it. */
+		if (Apps.empty() || (strConfig == strInitConfig && bLastInitOK))
+		{
+			iInputBlockSize = iTotalNumInputBits;
+			return;
+		}
+	}
+
+	/* Genuine (re)configuration: reset the MOT state for the new station /
+	   stream / application set. */
+	bInitConfigValid = true;
+	strInitConfig = strConfig;
+	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+		MOTObject[i].ResetMediaSnapshots();
+
+	iEPGService = -1;			/* no service */
+	iEPGPacketID = -1;
+	bSlideshowApp = false;
+	bEpgApp = false;
+
+	int iAppDataLen = 0;
+	for (size_t i = 0; i < Apps.size(); i++)
+	{
+		const CDataParam& p = Apps[i].DataParam;
+		if (p.ePacketModInd != CDataParam::PM_PACKET_MODE ||
+			p.iStreamID == STREAM_ID_NOT_USED)
+			continue;
+		if (p.iPacketID < 0 || p.iPacketID >= MAX_NUM_PACK_PER_STREAM)
+			continue;
+		eAppType[p.iPacketID] = GetAppType(p);
+		/* EPG is signalled by DAB AppID 7, or by the 0x5E0 / 1504 MOT
+		   Broadcast Website / EPG carousel (DRM-domain application
+		   identifier 1504 carries the same value). Report the EPG from
+		   this signalling instead of waiting for the first complete MOT
+		   EPG object, which can take several minutes. */
+		if ((p.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+		     (p.iUserAppIdent == DAB_AT_EPG || p.iUserAppIdent == 0x5E0)) ||
+		    (p.eAppDomain == CDataParam::AD_DRM_SPEC_APP &&
+		     p.iUserAppIdent == 1504))
+			bEpgApp = true;
+		/* A genuine slideshow application is signalled by DAB AppID 2 or
+		   DRM AppID 4. Generic MOT decoding of other DRM / Broadcast
+		   Website applications reuses AT_MOTSLIDESHOW as a decoder type,
+		   so eAppType alone must not be used for this flag. */
+		if ((p.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+		     p.iUserAppIdent == DAB_AT_MOTSLIDESHOW) ||
+		    (p.eAppDomain == CDataParam::AD_DRM_SPEC_APP &&
+		     p.iUserAppIdent == 4))
+			bSlideshowApp = true;
+		if (p.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+			p.iUserAppIdent == DAB_AT_EPG)
+		{
+			iEPGService = Apps[i].iShortID;
+			iEPGPacketID = p.iPacketID;
+			eAppType[p.iPacketID] = AT_EPG;
+		}
+		if (iAppDataLen == 0 && p.iPacketLen > 0)
+			iAppDataLen = p.iPacketLen;
+	}
+
 	/* Init application type (will be overwritten by correct type later */
-	eAppType[iServPacketID] = AT_NOT_SUP;
+	if (Apps.empty())
+		eAppType[iServPacketID] = AT_NOT_SUP;
 
 	/* Check, if service is activated. Also, only packet services can be
 	   decoded */
-	if ((iCurDataStreamID != STREAM_ID_NOT_USED) &&
+	if (((iCurDataStreamID != STREAM_ID_NOT_USED) &&
 		(Parameters.Service[iCurSelDataServ].DataParam.
-		 ePacketModInd == CDataParam::PM_PACKET_MODE))
+		 ePacketModInd == CDataParam::PM_PACKET_MODE)) || (iAppDataLen > 0))
 	{
 		/* Calculate total packet size. DRM standard: packet length: this
 		   field indicates the length in bytes of the data field of each
 		   packet specified as an unsigned binary number (the total packet
 		   length is three bytes longer as it includes the header and CRC
 		   fields) */
-		iTotalPacketSize =
+		iTotalPacketSize = iAppDataLen > 0 ? iAppDataLen + 3 :
 			Parameters.Service[iCurSelDataServ].DataParam.iPacketLen + 3;
 
 		/* Check total packet size, could be wrong due to wrong SDC */
@@ -395,7 +489,9 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 			/* Number of data packets in one data block */
 			iNumDataPackets = iTotalNumInputBytes / iTotalPacketSize;
 
-			eAppType[iServPacketID] = GetAppType(Parameters.Service[iCurSelDataServ].DataParam);
+			if (Apps.empty())
+				eAppType[iServPacketID] =
+					GetAppType(Parameters.Service[iCurSelDataServ].DataParam);
 
 			/* Check, if service ID of Journaline application has
 			   changed, that indicates that a new transmission is
@@ -435,11 +531,10 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 
 	/* Set input block size */
 	iInputBlockSize = iTotalNumInputBits;
+	bLastInitOK = !DoNotProcessData;
 
-	iEPGService = -1;			/* no service */
-	iEPGPacketID = -1;
-
-	/* look for EPG */
+	/* look for EPG from service-level parameters when SDC type 5 was absent */
+	if (Apps.empty())
 	for (int i = 0; i < (int) Parameters.Service.size(); i++)
 	{
 		if ((Parameters.Service[i].DataParam.eAppDomain ==
@@ -576,6 +671,12 @@ CDataDecoder::EAppType CDataDecoder::GetAppType(const CDataParam& DataParam)
 
 		case DAB_AT_EPG:
 			eAppType  = AT_EPG;
+			break;
+
+		case 0x5E0:		/* MOT Broadcast Website / EPG logo carousel
+				   (DRM-specific user application identifier, see
+				   DecDRM "Other(1504)") */
+			eAppType = AT_BROADCASTWEBSITE;
 			break;
 
 		case DAB_AT_JAVA:

@@ -785,6 +785,35 @@ CDataParam CParameter::GetDataParam(const int iShortID) const
     return Service[iShortID].DataParam;
 }
 
+void CParameter::ClearDataApplications()
+{
+    DataApplications.clear();
+}
+
+void CParameter::AddDataApplication(const int iShortID,
+                                    const CDataParam& NewDataParam)
+{
+    for (size_t i = 0; i < DataApplications.size(); i++)
+    {
+        SDataApplication& a = DataApplications[i];
+        if (a.iShortID == iShortID &&
+            a.DataParam.iStreamID == NewDataParam.iStreamID &&
+            a.DataParam.iPacketID == NewDataParam.iPacketID &&
+            a.DataParam.eAppDomain == NewDataParam.eAppDomain &&
+            a.DataParam.iUserAppIdent == NewDataParam.iUserAppIdent)
+        {
+            a.DataParam = NewDataParam;
+            return;
+        }
+    }
+    DataApplications.push_back(SDataApplication(iShortID, NewDataParam));
+}
+
+std::vector<CParameter::SDataApplication> CParameter::GetDataApplications() const
+{
+    return DataApplications;
+}
+
 void CParameter::SetInterleaverDepth(const ESymIntMod eNewDepth)
 {
     if (eSymbolInterlMode != eNewDepth)

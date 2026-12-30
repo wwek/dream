@@ -896,6 +896,22 @@ public:
         return iFrequency;
     }
 
+    /* SDC data entity type 5 applications (one per short ID / stream /
+       packet ID / application).  A DRM station may attach packet-mode data
+       applications such as EPG or MOT Broadcast Website to an audio service
+       while the FAC still reports zero data services. */
+    struct SDataApplication
+    {
+        int iShortID;
+        CDataParam DataParam;
+        SDataApplication() : iShortID(0) {}
+        SDataApplication(int iID, const CDataParam& p)
+            : iShortID(iID), DataParam(p) {}
+    };
+    void ClearDataApplications();
+    void AddDataApplication(const int iShortID, const CDataParam& NewDataParam);
+    std::vector<SDataApplication> GetDataApplications() const;
+
     void SetServiceParameters(int iShortID, const CService& newService);
 
     void SetCurSelAudioService(const int iNewService);
@@ -1097,6 +1113,7 @@ public:
 
     std::vector<CStream> Stream;
     std::vector<CService> Service;
+    std::vector<SDataApplication> DataApplications;
     std::vector<CRxStatus> AudioComponentStatus;
     std::vector<CRxStatus> DataComponentStatus;
 
