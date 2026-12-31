@@ -47,8 +47,9 @@ jobs:
           ldd ./dream
           ldd ./dream | grep -q libfdk-aac
           ! ldd ./dream | grep -E 'libsndfile|libasound|libgps'
-          ./dream --version | grep -q '2.2.5'
-          ./dream --help
+          ./dream --version | grep -q '2.2.6'
+          ./dream --help 2>&1 | grep -q -- '--audio-service'
+          ./dream --help 2>&1 | grep -q 'Console hotkeys'
 
       - name: Build and run MOT/media unit tests (normal + ThreadSanitizer)
         run: |
@@ -74,6 +75,8 @@ jobs:
             src/tables/TableCarMap.cpp \
             src/tables/TableFAC.cpp \
             src/util/CRC.cpp \
+            src/util/FileTyper.cpp \
+            src/util/Settings.cpp \
             src/util/Utilities.cpp \
             src/util/Reassemble.cpp \
             src/matlib/MatlibStdToolbox.cpp \
