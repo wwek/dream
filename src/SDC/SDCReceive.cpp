@@ -204,37 +204,68 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
             iBitsConsumed += 12 + iNumBitsEntity;
         }
 
-        /* Apply one stable DataParam for the packet-mode data service.
+        /* Apply one stable DataParam per short ID (service).
            Broadcasters such as CNR_1 attach several type 5 applications to the
            same audio service / MSC stream; all of them are kept in
-           DataApplications and decoded by their packet ID. Choosing the
-           smallest (short ID, packet ID) keeps Service::DataParam constant
-           across SDC blocks, so SetDataParam() does not trigger
-           InitsForDataParam() (and therefore does not reset the MOT decoder)
+           DataApplications and decoded by their packet ID. Selecting one stable
+           representative per short ID (preferring packet-mode with smallest
+           packet ID, falling back to synchronous stream mode if only sync
+           streams exist for that short ID) preserves multi-service and
+           synchronous-stream stations while keeping Service::DataParam constant
+           across SDC blocks so SetDataParam() does not reset the MOT decoder
            on every SDC update. */
         if (!bError)
         {
             Parameter.Lock();
             const std::vector<CParameter::SDataApplication> Apps =
                 Parameter.GetDataApplications();
-            size_t iBest = 0;
-            bool bFound = false;
+            bool bHasBest[MAX_NUM_SERVICES];
+            CDataParam BestParam[MAX_NUM_SERVICES];
+            for (int s = 0; s < MAX_NUM_SERVICES; s++)
+                bHasBest[s] = false;
+
             for (size_t i = 0; i < Apps.size(); i++)
             {
-                if (Apps[i].DataParam.ePacketModInd != CDataParam::PM_PACKET_MODE ||
-                    Apps[i].DataParam.iStreamID == STREAM_ID_NOT_USED)
+                const int s = Apps[i].iShortID;
+                const CDataParam& p = Apps[i].DataParam;
+                if (s < 0 || s >= MAX_NUM_SERVICES ||
+                    p.iStreamID == STREAM_ID_NOT_USED)
                     continue;
-                if (!bFound ||
-                    Apps[i].iShortID < Apps[iBest].iShortID ||
-                    (Apps[i].iShortID == Apps[iBest].iShortID &&
-                     Apps[i].DataParam.iPacketID < Apps[iBest].DataParam.iPacketID))
+
+                if (!bHasBest[s])
                 {
-                    iBest = i;
-                    bFound = true;
+                    BestParam[s] = p;
+                    bHasBest[s] = true;
+                    continue;
+                }
+
+                const bool bNewPkt = (p.ePacketModInd == CDataParam::PM_PACKET_MODE);
+                const bool bCurPkt = (BestParam[s].ePacketModInd == CDataParam::PM_PACKET_MODE);
+                if (bNewPkt && !bCurPkt)
+                {
+                    BestParam[s] = p;
+                }
+                else if (bNewPkt && bCurPkt)
+                {
+                    if (p.iPacketID < BestParam[s].iPacketID ||
+                        (p.iPacketID == BestParam[s].iPacketID &&
+                         p.iStreamID < BestParam[s].iStreamID))
+                    {
+                        BestParam[s] = p;
+                    }
+                }
+                else if (!bNewPkt && !bCurPkt)
+                {
+                    if (p.iStreamID < BestParam[s].iStreamID)
+                        BestParam[s] = p;
                 }
             }
-            if (bFound)
-                Parameter.SetDataParam(Apps[iBest].iShortID, Apps[iBest].DataParam);
+
+            for (int s = 0; s < MAX_NUM_SERVICES; s++)
+            {
+                if (bHasBest[s])
+                    Parameter.SetDataParam(s, BestParam[s]);
+            }
             Parameter.Unlock();
         }
 
@@ -694,6 +725,18 @@ bool CSDCReceive::DataEntityType5(CVector<_BINARY>* pbiData,
 
     case 1: /* 1 */
         DataParam.ePacketModInd = CDataParam::PM_PACKET_MODE;
+
+        /* Packet mode requires 20 bits total (5 bits already consumed + 15
+           bits below), so iLengthOfBody must be at least 2 bytes (2*8+4=20).
+           If malformed (iLengthOfBody < 2), consume the remaining entity bits
+           and report an error without over-reading into the next entity. */
+        if (iLengthOfBody < 2)
+        {
+            const int iRemBits = iLengthOfBody * 8 - 1;
+            if (iRemBits > 0)
+                (*pbiData).Separate(iRemBits);
+            return true;
+        }
 
         /* Descriptor */
         /* Data unit indicator */

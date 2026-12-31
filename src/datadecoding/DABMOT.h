@@ -568,28 +568,45 @@ class CMOTDABDec
 
     void GetObject (CMOTObject & NewMOTObject, TTransportID TransportID)
     {
-        NewMOTObject = MOTCarousel[TransportID];
+#ifdef QT_CORE_LIB
+        QMutexLocker locker(&guard);
+#endif
+        std::map < TTransportID, CMOTObject >::const_iterator it =
+            MOTCarousel.find(TransportID);
+        if (it != MOTCarousel.end())
+            NewMOTObject = it->second;
     }
 
     void GetDirectory (CMOTDirectory & MOTDirectoryOut)
     {
+#ifdef QT_CORE_LIB
+        QMutexLocker locker(&guard);
+#endif
         MOTDirectoryOut = MOTDirectory;
     }
 
     bool NewObjectAvailable ();
 
     /* Read-only snapshot of the latest complete media object of a given kind
-       (EPG / still image). It is filled in DeliverIfReady() on every MOT
+       (EPG / slideshow / logo). It is filled in DeliverIfReady() on every MOT
        object completion, independently of the Qt GUI queue, so it also works
-       in console / OWRX builds. Access is serialised by the owning
-       CDataDecoder (CModul::Mutex). */
+       in console / OWRX builds. Access is serialised by MediaMutex. */
     struct CMediaSnapshot
     {
-        CMediaSnapshot ():bValid(false), bEpg(false), uiSerial(0), iContentType(0),
-            iContentSubType(0), iUniqueBodyVersion(0), TransportID(-1) { }
+        enum EMediaKind
+        {
+            MK_EPG = 0,
+            MK_SLIDESHOW = 1,
+            MK_LOGO = 2
+        };
+
+        CMediaSnapshot ():bValid(false), bEpg(false), eKind(MK_LOGO),
+            uiSerial(0), iContentType(0), iContentSubType(0),
+            iUniqueBodyVersion(0), TransportID(-1) { }
 
         bool bValid;
-        bool bEpg;      /* true: EPG object, false: MOT picture / logo */
+        bool bEpg;      /* true: EPG object, false: MOT picture (slideshow or logo) */
+        EMediaKind eKind;
         unsigned long long uiSerial;  /* increases with every delivery (process wide) */
         int iContentType;
         int iContentSubType;
@@ -601,8 +618,29 @@ class CMOTDABDec
         std::vector < unsigned char > vecData;
     };
 
+    static const size_t MAX_EPG_SNAPSHOT_BYTES   = 256u * 1024u;
+    static const size_t MAX_IMAGE_SNAPSHOT_BYTES = 256u * 1024u;
+    static const size_t MAX_PENDING_MEDIA_COUNT  = 16u;
+    static const size_t MAX_PENDING_MEDIA_BYTES  = 1024u * 1024u;
+    static const size_t MAX_SEEN_MEDIA_ENTRIES   = 32u;
+
+    void SetPictureKind (CMediaSnapshot::EMediaKind eKind)
+    {
+        CMutexLocker locker(MediaMutex);
+        ePictureKind = (eKind == CMediaSnapshot::MK_SLIDESHOW)
+            ? CMediaSnapshot::MK_SLIDESHOW
+            : CMediaSnapshot::MK_LOGO;
+    }
+
+    bool HasEpgSnapshot () const
+    {
+        CMutexLocker locker(MediaMutex);
+        return EpgMedia.bValid;
+    }
+
     void GetMediaSnapshots (CMediaSnapshot & Epg, CMediaSnapshot & Picture) const
     {
+        CMutexLocker locker(MediaMutex);
         Epg = EpgMedia;
         Picture = PictureMedia;
     }
@@ -610,44 +648,70 @@ class CMOTDABDec
     /* Completed media objects waiting to be sent to the status clients.
        Several objects may complete in one ProcessDirectory() pass; a single
        "latest snapshot" would silently drop all but the last one. */
-    bool HasPendingMedia () const { return !PendingMedia.empty (); }
+    bool HasPendingMedia () const
+    {
+        CMutexLocker locker(MediaMutex);
+        return !PendingMedia.empty ();
+    }
     unsigned long long PeekPendingMediaSerial () const
     {
+        CMutexLocker locker(MediaMutex);
         return PendingMedia.empty () ? 0 : PendingMedia.front ().uiSerial;
     }
     bool PopPendingMedia (CMediaSnapshot & Out)
     {
+        CMutexLocker locker(MediaMutex);
         if (PendingMedia.empty ())
             return false;
-        Out = PendingMedia.front ();
+        const size_t iFrontBytes = PendingMedia.front ().vecData.size ();
+        iPendingMediaBytes = (iPendingMediaBytes >= iFrontBytes)
+            ? (iPendingMediaBytes - iFrontBytes) : 0;
+        Out = std::move (PendingMedia.front ());
         PendingMedia.pop_front ();
         return true;
     }
 
     void ResetMediaSnapshots ()
     {
+        CMutexLocker locker(MediaMutex);
         EpgMedia = CMediaSnapshot ();
         PictureMedia = CMediaSnapshot ();
         PendingMedia.clear ();
+        iPendingMediaBytes = 0;
+        SeenMedia.clear ();
+        ePictureKind = CMediaSnapshot::MK_LOGO;
     }
+
+    static bool IsEpgObject (CMOTObject &Obj);
+    static bool IsPictureObject (CMOTObject &Obj);
 
     /* push from lower level */
     void AddDataUnit (CVector < _BINARY > &vecbiNewData);
 
   protected:
 
+    struct CMediaFingerprint
+    {
+        std::string strName;
+        size_t iSize;
+        uint64_t uiHash;
+        CMediaSnapshot::EMediaKind eKind;
+    };
+
     void ProcessDirectory (CBitReassembler &MOTDir);
 
     void DeliverIfReady (TTransportID TransportID);
 
     void UpdateMediaSnapshot (CMOTObject &Obj);
-    static bool IsEpgObject (CMOTObject &Obj);
-    static bool IsPictureObject (CMOTObject &Obj);
 
-    /* Snapshots of the latest EPG / image MOT objects */
+    /* Snapshots, bounded pending queue and dedup cache protected by MediaMutex */
+    mutable CMutex MediaMutex;
     CMediaSnapshot EpgMedia;
     CMediaSnapshot PictureMedia;
     std::deque < CMediaSnapshot > PendingMedia;
+    size_t iPendingMediaBytes;
+    std::deque < CMediaFingerprint > SeenMedia;
+    CMediaSnapshot::EMediaKind ePictureKind;
 
     /* These fields are the in-progress carousel objects */
     enum

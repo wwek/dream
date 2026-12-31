@@ -168,6 +168,7 @@ CParameter::CParameter(const CParameter& p):
     eTransmitCurrentTime(p.eTransmitCurrentTime),
     MSCPrLe(p.MSCPrLe),
     Stream(p.Stream), Service(p.Service),
+    DataApplications(p.DataApplications),
 	AudioComponentStatus(p.AudioComponentStatus),DataComponentStatus(p.DataComponentStatus),
 	iNumBitsHierarchFrameTotal(p.iNumBitsHierarchFrameTotal),
     iNumDecodedBitsMSC(p.iNumDecodedBitsMSC),
@@ -277,6 +278,7 @@ CParameter& CParameter::operator=(const CParameter& p)
     MSCPrLe = p.MSCPrLe;
     Stream = p.Stream;
     Service = p.Service;
+    DataApplications = p.DataApplications;
 	AudioComponentStatus = p.AudioComponentStatus;
 	DataComponentStatus = p.DataComponentStatus;
     iNumBitsHierarchFrameTotal = p.iNumBitsHierarchFrameTotal;
@@ -455,6 +457,9 @@ void CParameter::ResetServicesStreams()
         Stream[0].iLenPartA = 0;
         Stream[0].iLenPartB = 1044;
     }
+
+    /* Clear SDC type 5 application list whenever services/streams are reset */
+    ClearDataApplications();
 
     /* Reset alternative frequencies */
     AltFreqSign.Reset();
@@ -793,19 +798,29 @@ void CParameter::ClearDataApplications()
 void CParameter::AddDataApplication(const int iShortID,
                                     const CDataParam& NewDataParam)
 {
+    if (iShortID < 0 || iShortID >= MAX_NUM_SERVICES)
+        return;
+
     for (size_t i = 0; i < DataApplications.size(); i++)
     {
         SDataApplication& a = DataApplications[i];
-        if (a.iShortID == iShortID &&
-            a.DataParam.iStreamID == NewDataParam.iStreamID &&
-            a.DataParam.iPacketID == NewDataParam.iPacketID &&
-            a.DataParam.eAppDomain == NewDataParam.eAppDomain &&
-            a.DataParam.iUserAppIdent == NewDataParam.iUserAppIdent)
+        const bool bSameSlot =
+            (NewDataParam.ePacketModInd == CDataParam::PM_PACKET_MODE)
+                ? (a.iShortID == iShortID &&
+                   a.DataParam.ePacketModInd == CDataParam::PM_PACKET_MODE &&
+                   a.DataParam.iStreamID == NewDataParam.iStreamID &&
+                   a.DataParam.iPacketID == NewDataParam.iPacketID)
+                : (a.iShortID == iShortID &&
+                   a.DataParam.ePacketModInd == NewDataParam.ePacketModInd &&
+                   a.DataParam.iStreamID == NewDataParam.iStreamID);
+        if (bSameSlot)
         {
             a.DataParam = NewDataParam;
             return;
         }
     }
+    if (DataApplications.size() >= MAX_DATA_APPLICATIONS)
+        return;
     DataApplications.push_back(SDataApplication(iShortID, NewDataParam));
 }
 

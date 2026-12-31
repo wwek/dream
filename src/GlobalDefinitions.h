@@ -275,23 +275,73 @@ protected:
 };
 
 #else
-/* No GUI and no threads, we do not need mutex in this case */
+# include <chrono>
+# include <condition_variable>
+# include <mutex>
+
+/* Real synchronization primitives for non-Qt (console / owrx) builds */
 
 class CMutex
 {
 public:
-    void Lock() {}
-    void Unlock() {}
+    CMutex() = default;
+    CMutex(const CMutex&) = delete;
+    CMutex& operator=(const CMutex&) = delete;
+
+    void Lock() {
+        Mutex.lock();
+    }
+    void Unlock() {
+        Mutex.unlock();
+    }
+protected:
+    std::mutex Mutex;
+friend class CWaitCondition;
 };
 
 class CWaitCondition
 {
 public:
-    void WakeOne() {}
-    bool Wait(CMutex*, unsigned long) {return true;}
+    void WakeOne() {
+        WaitCond.notify_one();
+    }
+    bool Wait(CMutex* mutex, unsigned long time) {
+        if (mutex == nullptr)
+            return false;
+        std::unique_lock<std::mutex> lock(mutex->Mutex, std::adopt_lock);
+        bool bSignaled = true;
+        if (time == std::numeric_limits<unsigned long>::max())
+        {
+            WaitCond.wait(lock);
+        }
+        else
+        {
+            bSignaled = (WaitCond.wait_for(lock, std::chrono::milliseconds(time)) ==
+                         std::cv_status::no_timeout);
+        }
+        lock.release();
+        return bSignaled;
+    }
+protected:
+    std::condition_variable WaitCond;
 };
 
 #endif
+
+class CMutexLocker
+{
+public:
+    explicit CMutexLocker(CMutex& mutex) : Mutex(mutex) {
+        Mutex.Lock();
+    }
+    ~CMutexLocker() {
+        Mutex.Unlock();
+    }
+    CMutexLocker(const CMutexLocker&) = delete;
+    CMutexLocker& operator=(const CMutexLocker&) = delete;
+private:
+    CMutex& Mutex;
+};
 
 class CGenErr
 {

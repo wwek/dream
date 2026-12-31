@@ -7,44 +7,44 @@
 
 ## 📋 快速概览
 
-StatusBroadcast 支持三种 DRM 媒体服务:
+StatusBroadcast 支持以下 DRM 媒体服务与内容推送:
 
-| 服务 | 检测 | 提取 | 说明 |
+| 服务 / 负载键 | 检测 (`media.*`) | 提取 (`media_content.*`) | 说明 |
 |------|-----|------|------|
-| **EPG (节目指南)** | ✅ | ✅ | 完整实现,Base64 编码 |
-| **Slideshow (图片)** | ✅ | ✅ | 完整实现,Base64 编码 |
-| **Journaline (新闻)** | ✅ | ❌ | 仅检测可用性 |
+| **EPG (节目指南)** | ✅ `program_guide` | ✅ `program_guide` | 支持二进制 TLV (ETSI TS 102 371) 与 XML，Base64 编码，单对象上限 256 KiB |
+| **Slideshow (幻灯片)** | ✅ `slideshow` | ✅ `slideshow` | 仅限标准 MOT Slideshow 应用 (`DAB_AT_MOTSLIDESHOW = 2`)，Base64 编码，单对象上限 256 KiB |
+| **Logo (台标 / 非 Slideshow 图片)** | — (不点亮 `slideshow`) | ✅ `logo` | 来自 EPG / Broadcast Website / 通用 MOT carousel 的图片对象，与 `slideshow` 严格区分 |
+| **Journaline (新闻)** | ✅ `journaline` | ❌ | 仅检测可用性（支持独立数据服务及音频服务附带的 SDC Type 5 应用） |
 
 ---
 
 ## 🏗️ 实现架构
 
-### 两阶段设计
+### 三阶段无嵌套锁设计
 
 ```
-CollectStatusJSON() - 每 500ms 调用
+CollectStatusJSON() - 每 500ms 调用（仅在有客户端连接时消费待发队列）
           │
-    ┌─────┴─────┐
-    ▼           ▼
-Phase 1     Phase 2
-状态检测     内容提取
-(604-625)   (627-713)
-    │           │
-    ▼           ▼
-media{}     media_content{}
+    ┌─────┼──────────┐
+    ▼     ▼          ▼
+Phase 1  Phase 2   Phase 3
+短锁拷   独立聚合   完全无锁
+Param    媒体状态   Base64/JSON
 ```
 
-**Phase 1: 状态驱动检测**
-- 检查 `GetAppType()` 判断服务配置
-- 立即设置标志: `bHasProgramGuide`, `bHasJournaline`, `bHasSlideshow`
-- 不依赖事件,避免事件丢失
-- 性能: < 0.1ms
+**Phase 1: RAII 短锁拷贝 `Parameters`**
+- 通过 RAII 锁拷贝标量、状态、信号质量、服务元数据后立即释放 `Parameters.Lock()`
+- 绝不在持有 `Parameters.Lock()` 期间访问 `CDataDecoder`，彻底避免与接收线程产生 AB-BA 死锁
 
-**Phase 2: 事件驱动提取**
-- 检查 `NewObjectAvailable()` 判断新对象
-- 使用 `iUniqueBodyVersion` 版本号去重
-- Base64 编码二进制数据
-- 一次性推送,不重复
+**Phase 2: 独立原子聚合 `CDataDecoder::CollectMediaBroadcastState()`**
+- 单独获取叶子锁 `MediaStateMutex`，一次性读取 `bHasEpgApp`、`bHasSlideshowApp`、`bHasJournalineApp`、`bHasEpgSnapshot`（仅布尔值，无大块拷贝）
+- 仅在有客户端连接（`bConsumePending == true`）时从有界 `PendingMedia` 队列（每 PacketID 上限 16 条 / 1 MiB）弹出至多 1 个待发对象，避免无客户端时静默排空队列
+- `CMOTDABDec` 使用每 PacketID 最多 32 条的有界 LRU 指纹缓存 `(name, size, fnv1a_64, kind)` 进行多文件 carousel 去重（例如 `EIB`/`EHB` 交替或 4 张不同尺寸台标轮播）
+- 对后连入的客户端，若此前队列已被消费，自动补发一次最新缓存的 EPG / 图片快照
+
+**Phase 3: 完全无锁 Base64 编码与 JSON 拼装**
+- `Base64Encode` 预先 `reserve`，避免反复扩容
+- 根据 `CMediaSnapshot::EMediaKind` 分别输出 `media_content.program_guide`、`media_content.slideshow` 或 `media_content.logo`
 
 ---
 
@@ -55,7 +55,7 @@ media{}     media_content{}
   "media": {
     "program_guide": true,
     "journaline": true,
-    "slideshow": true
+    "slideshow": false
   },
   "media_content": {
     "program_guide": {
@@ -64,12 +64,47 @@ media{}     media_content{}
       "description": "Electronic Program Guide",
       "size": 12345,
       "data": "PD94bWwgdmVyc2lvbj0iMS4wIj8+..."
-    },
+    }
+  }
+}
+```
+
+当接收到标准 MOT Slideshow（`DAB_AT_MOTSLIDESHOW = 2`）图片时，`media_content` 键为 `slideshow`：
+
+```json
+{
+  "media": {
+    "program_guide": false,
+    "journaline": false,
+    "slideshow": true
+  },
+  "media_content": {
     "slideshow": {
       "timestamp": 1730185850,
-      "name": "station_logo.jpg",
+      "name": "slide01.jpg",
       "mime": "image/jpeg",
       "size": 8192,
+      "data": "/9j/4AAQSkZJRgABAQAAAQABAAD..."
+    }
+  }
+}
+```
+
+当接收到 EPG / Broadcast Website / 通用 MOT carousel 中的图片（如电台台标）时，`media.slideshow` 保持 `false`，`media_content` 键为 `logo`：
+
+```json
+{
+  "media": {
+    "program_guide": true,
+    "journaline": true,
+    "slideshow": false
+  },
+  "media_content": {
+    "logo": {
+      "timestamp": 1730185852,
+      "name": "station_logo.png",
+      "mime": "image/png",
+      "size": 4096,
       "data": "iVBORw0KGgoAAAANSUhEUg..."
     }
   }
@@ -77,9 +112,9 @@ media{}     media_content{}
 ```
 
 **说明**:
-- `media`: 服务可用性标志(每次都返回)
-- `media_content`: 新内容数据(仅在有更新时出现)
-- `data`: Base64 编码的二进制数据
+- `media`: 服务可用性标志（每次有信号时返回）
+- `media_content`: 新完成的对象数据（每次 tick 至多推送 1 个对象，键名为 `program_guide`、`slideshow` 或 `logo`）
+- `data`: Base64 编码的二进制数据（单对象上限 256 KiB）
 
 ---
 

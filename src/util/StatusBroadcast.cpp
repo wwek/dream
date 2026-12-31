@@ -40,6 +40,9 @@
 #include <unistd.h>
 #include <fcntl.h>
 #include <cerrno>
+#ifndef MSG_NOSIGNAL
+#define MSG_NOSIGNAL 0
+#endif
 #endif
 
 #include <cstring>
@@ -56,6 +59,7 @@ CStatusBroadcast::CStatusBroadcast()
     , strSocketPath("")
     , iServerFd(-1)
     , bRunning(false)
+    , bAnyMediaConsumed(false)
 {
 }
 
@@ -163,6 +167,7 @@ void CStatusBroadcast::Stop()
     for (const CClient& client : vecClients)
         close(client.fd);
     vecClients.clear();
+    bAnyMediaConsumed = false;
 
     // Close server socket
     if (iServerFd >= 0)
@@ -189,6 +194,115 @@ void CStatusBroadcast::Stop()
 #endif
 }
 
+namespace {
+
+struct CParamLockGuard
+{
+    CParameter& Parameters;
+    explicit CParamLockGuard(CParameter& p) : Parameters(p) { Parameters.Lock(); }
+    ~CParamLockGuard() { Parameters.Unlock(); }
+    CParamLockGuard(const CParamLockGuard&) = delete;
+    CParamLockGuard& operator=(const CParamLockGuard&) = delete;
+};
+
+struct SServiceSnapshot
+{
+    uint32_t iServiceID;
+    std::string strLabel;
+    bool bIsAudio;
+    int iAudioCoding;
+    _REAL rBitrateKbps;
+    CAudioParam::EAudioMode eAudioMode;
+    _REAL rPartABLenRat;
+    bool bTextFlag;
+    std::string strTextMessage;
+    std::string strLanguageCode;
+    int iLanguage;
+    int iServiceDescr;
+    std::string strCountryCode;
+};
+
+struct SStatusSnapshot
+{
+    int msc;
+    int sdc;
+    int fac;
+    int timeSync;
+    int frame;
+    int inter;
+    _REAL rIFLevel;
+    _REAL rSNR;
+    int iRobustness;
+    int iBandwidth;
+    bool bSignal;
+
+    int iInterleaver;
+    int iSDCMode;
+    int iMSCMode;
+    int iProtLevelA;
+    int iProtLevelB;
+    int iNumAudioServices;
+    int iNumDataServices;
+    _REAL rBandwidthKHz;
+
+    int iYear;
+    int iMonth;
+    int iDay;
+    int iUTCHour;
+    int iUTCMin;
+    bool bValidUTCOffsetAndSense;
+    int iUTCOff;
+    int iUTCSense;
+
+    _REAL rWMERMSC;
+    _REAL rMER;
+    _REAL rSigmaEstimate;
+    _REAL rMinDelay;
+    _REAL rMaxDelay;
+
+    _REAL rDCFrequency;
+    _REAL rSampleOffset;
+    _REAL rSampleRate;
+
+    bool bHasJournalineService;
+    std::vector<SServiceSnapshot> vecServices;
+};
+
+static std::string BuildMediaEntryJSON(const CMOTDABDec::CMediaSnapshot& Obj,
+                                       const time_t tNow,
+                                       std::string (*fnEscape)(const std::string&),
+                                       std::string (*fnBase64)(const unsigned char*, size_t))
+{
+    std::ostringstream entry;
+    if (Obj.eKind == CMOTDABDec::CMediaSnapshot::MK_EPG)
+    {
+        entry << "\"program_guide\":{";
+        entry << "\"timestamp\":" << tNow;
+        entry << ",\"name\":\"" << fnEscape(Obj.strName) << "\"";
+        entry << ",\"description\":\"" << fnEscape(Obj.strContentDescription) << "\"";
+        entry << ",\"size\":" << Obj.vecData.size();
+        if (!Obj.vecData.empty())
+            entry << ",\"data\":\"" << fnBase64(&Obj.vecData[0], Obj.vecData.size()) << "\"";
+        entry << "}";
+    }
+    else
+    {
+        const char* pszKey = (Obj.eKind == CMOTDABDec::CMediaSnapshot::MK_SLIDESHOW)
+            ? "slideshow" : "logo";
+        entry << "\"" << pszKey << "\":{";
+        entry << "\"timestamp\":" << tNow;
+        entry << ",\"name\":\"" << fnEscape(Obj.strName) << "\"";
+        entry << ",\"mime\":\"" << fnEscape(Obj.strMimeType) << "\"";
+        entry << ",\"size\":" << Obj.vecData.size();
+        if (!Obj.vecData.empty())
+            entry << ",\"data\":\"" << fnBase64(&Obj.vecData[0], Obj.vecData.size()) << "\"";
+        entry << "}";
+    }
+    return entry.str();
+}
+
+} // anonymous namespace
+
 void CStatusBroadcast::BroadcastLoop()
 {
 #ifdef _WIN32
@@ -201,9 +315,79 @@ void CStatusBroadcast::BroadcastLoop()
         // Accept new client connections
         AcceptNewClients();
 
-        // Collect status and broadcast
-        std::string strJSON = CollectStatusJSON();
-        BroadcastToClients(strJSON);
+        // Do not pop or drain PendingMedia while zero clients are connected
+        if (!vecClients.empty())
+        {
+            bool bAnyNeedsReplay = false;
+            for (const CClient& client : vecClients)
+            {
+                if (client.bNeedsCachedReplay)
+                {
+                    bAnyNeedsReplay = true;
+                    break;
+                }
+            }
+
+            unsigned long long uiPoppedSerial = 0;
+            std::string strReplayBase;
+            std::string strJSON = CollectStatusJSON(true,
+                                                    &uiPoppedSerial,
+                                                    bAnyNeedsReplay ? &strReplayBase : nullptr);
+            if (uiPoppedSerial != 0)
+                bAnyMediaConsumed = true;
+
+            BroadcastToClients(strJSON);
+
+            /* Replay the latest cached EPG / picture snapshots once to any
+               newly connected client if earlier pending items were already
+               consumed before it joined (skipping any object just pushed). */
+            if (bAnyNeedsReplay && !strReplayBase.empty() && pDRMReceiver != nullptr)
+            {
+                CDataDecoder* pDataDecoder = pDRMReceiver->GetDataDecoder();
+                if (pDataDecoder != nullptr)
+                {
+                    CMOTDABDec::CMediaSnapshot Epg, Picture;
+                    pDataDecoder->GetMediaSnapshots(Epg, Picture);
+                    const time_t tNow = std::time(nullptr);
+
+                    std::vector<std::string> vecReplayMsgs;
+                    if (Epg.bValid && Epg.uiSerial != uiPoppedSerial)
+                    {
+                        vecReplayMsgs.push_back(
+                            strReplayBase + ",\"media_content\":{" +
+                            BuildMediaEntryJSON(Epg, tNow, &JsonEscape, &Base64Encode) + "}}");
+                    }
+                    if (Picture.bValid && Picture.uiSerial != uiPoppedSerial)
+                    {
+                        vecReplayMsgs.push_back(
+                            strReplayBase + ",\"media_content\":{" +
+                            BuildMediaEntryJSON(Picture, tNow, &JsonEscape, &Base64Encode) + "}}");
+                    }
+
+                    size_t idx = 0;
+                    while (idx < vecClients.size())
+                    {
+                        if (!vecClients[idx].bNeedsCachedReplay)
+                        {
+                            ++idx;
+                            continue;
+                        }
+                        vecClients[idx].bNeedsCachedReplay = false;
+                        bool bAlive = true;
+                        for (const std::string& strReplay : vecReplayMsgs)
+                        {
+                            if (!SendToClient(idx, strReplay))
+                            {
+                                bAlive = false;
+                                break;
+                            }
+                        }
+                        if (bAlive)
+                            ++idx;
+                    }
+                }
+            }
+        }
 
         // Sleep for update interval
         std::this_thread::sleep_for(std::chrono::milliseconds(UPDATE_INTERVAL_MS));
@@ -215,18 +399,72 @@ void CStatusBroadcast::AcceptNewClients()
 {
 #ifndef _WIN32
     // Unix/Linux/macOS only
-    // Non-blocking accept
-    int client_fd = accept(iServerFd, nullptr, nullptr);
-    if (client_fd >= 0)
+    // Non-blocking accept loop for all pending connections
+    for (;;)
     {
+        int client_fd = accept(iServerFd, nullptr, nullptr);
+        if (client_fd < 0)
+            break;
+
         // Set non-blocking mode for client socket
         int flags = fcntl(client_fd, F_GETFL, 0);
-        fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
+        if (flags >= 0)
+            fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
 
-        vecClients.push_back(CClient{client_fd, std::string()});
+#ifdef SO_NOSIGPIPE
+        int iNoSigPipe = 1;
+        setsockopt(client_fd, SOL_SOCKET, SO_NOSIGPIPE, &iNoSigPipe, sizeof(iNoSigPipe));
+#endif
+
+        vecClients.push_back(CClient{client_fd, std::string(), bAnyMediaConsumed});
         fprintf(stderr, "StatusBroadcast: Client connected (fd=%d, total=%zu)\n",
                 client_fd, vecClients.size());
     }
+#endif
+}
+
+bool CStatusBroadcast::SendToClient(size_t iClientIndex, const std::string& strJSON)
+{
+#ifndef _WIN32
+    if (iClientIndex >= vecClients.size())
+        return false;
+
+    const size_t MAX_PENDING_BYTES = 8u * 1024u * 1024u;
+    CClient& client = vecClients[iClientIndex];
+    client.strPending += strJSON;
+    client.strPending += '\n';
+
+    bool bFailed = false;
+    while (!client.strPending.empty())
+    {
+        const ssize_t sent = send(client.fd, client.strPending.data(),
+                                  client.strPending.size(), MSG_NOSIGNAL);
+        if (sent > 0)
+        {
+            client.strPending.erase(0, static_cast<size_t>(sent));
+            continue;
+        }
+        if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+            break;  /* socket buffer full, retry on next tick */
+        if (sent < 0 && errno == EINTR)
+            continue;
+        bFailed = true;
+        break;
+    }
+
+    if (bFailed || client.strPending.size() > MAX_PENDING_BYTES)
+    {
+        /* Client disconnected or is not draining its socket */
+        fprintf(stderr, "StatusBroadcast: Client disconnected (fd=%d)\n", client.fd);
+        close(client.fd);
+        vecClients.erase(vecClients.begin() + static_cast<std::ptrdiff_t>(iClientIndex));
+        return false;
+    }
+    return true;
+#else
+    (void)iClientIndex;
+    (void)strJSON;
+    return false;
 #endif
 }
 
@@ -237,146 +475,187 @@ void CStatusBroadcast::BroadcastToClients(const std::string& strJSON)
     if (vecClients.empty())
         return;
 
-    // Add newline for line-based parsing
-    const std::string message = strJSON + "\n";
-
-    // Broadcast to all clients. Client sockets are non-blocking, so send()
-    // may accept only part of the line or fail with EAGAIN; keep the unsent
-    // tail per client and retry on the next tick instead of dropping the line
-    // (which would desynchronise the newline-delimited JSON stream).
-    const size_t MAX_PENDING_BYTES = 8u * 1024u * 1024u;
-    auto it = vecClients.begin();
-    while (it != vecClients.end())
+    size_t idx = 0;
+    while (idx < vecClients.size())
     {
-        it->strPending += message;
-
-        bool bFailed = false;
-        while (!it->strPending.empty())
-        {
-            const ssize_t sent = send(it->fd, it->strPending.data(),
-                                      it->strPending.size(), MSG_NOSIGNAL);
-            if (sent > 0)
-            {
-                it->strPending.erase(0, static_cast<size_t>(sent));
-                continue;
-            }
-            if (sent < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                break;  /* socket buffer full, retry on next tick */
-            if (sent < 0 && errno == EINTR)
-                continue;
-            bFailed = true;
-            break;
-        }
-
-        if (bFailed || it->strPending.size() > MAX_PENDING_BYTES)
-        {
-            /* Client disconnected or is not draining its socket */
-            fprintf(stderr, "StatusBroadcast: Client disconnected (fd=%d)\n", it->fd);
-            close(it->fd);
-            it = vecClients.erase(it);
-        }
-        else
-        {
-            ++it;
-        }
+        if (SendToClient(idx, strJSON))
+            ++idx;
     }
+#else
+    (void)strJSON;
 #endif
 }
 
-std::string CStatusBroadcast::CollectStatusJSON()
+std::string CStatusBroadcast::CollectStatusJSON(bool bConsumePending,
+                                                unsigned long long* pPoppedSerial,
+                                                std::string* pReplayBaseJSON)
 {
+    if (pPoppedSerial != nullptr)
+        *pPoppedSerial = 0;
+    if (pReplayBaseJSON != nullptr)
+        pReplayBaseJSON->clear();
+
     if (pDRMReceiver == nullptr)
         return "{}";
 
     CParameter& Parameters = *pDRMReceiver->GetParameters();
+    CDataDecoder* pDataDecoder = pDRMReceiver->GetDataDecoder();
 
-    /* The receiver thread updates Parameters concurrently; take a consistent
-       snapshot for the whole JSON document. */
-    Parameters.Lock();
+    /* =====================================================================
+       Phase 1: Acquire Parameters.Lock() via RAII guard, copy ONLY scalars,
+       short strings and service metadata, then immediately release it.
+       Never call into CDataDecoder while holding Parameters.Lock()!
+       ===================================================================== */
+    SStatusSnapshot snap;
+    snap.bSignal = false;
+    snap.rSNR = 0.0;
+    snap.iRobustness = -1;
+    snap.iBandwidth = -1;
+    snap.iInterleaver = -1;
+    snap.iSDCMode = -1;
+    snap.iMSCMode = -1;
+    snap.iProtLevelA = -1;
+    snap.iProtLevelB = -1;
+    snap.iNumAudioServices = 0;
+    snap.iNumDataServices = 0;
+    snap.rBandwidthKHz = 0.0;
+    snap.rWMERMSC = -1.0;
+    snap.rMER = -1.0;
+    snap.rSigmaEstimate = -1.0;
+    snap.rMinDelay = -1.0;
+    snap.rMaxDelay = -1.0;
+    snap.bHasJournalineService = false;
 
-    // Quick snapshot of all status values
-    // Reference: KiwiSDR ConsoleIO.cpp:156-296
-
-    int msc = ETypeRxStatus2int(Parameters.ReceiveStatus.SLAudio.GetStatus());
-    int sdc = ETypeRxStatus2int(Parameters.ReceiveStatus.SDC.GetStatus());
-    int fac = ETypeRxStatus2int(Parameters.ReceiveStatus.FAC.GetStatus());
-    int timeSync = ETypeRxStatus2int(Parameters.ReceiveStatus.TSync.GetStatus());
-    int frame = ETypeRxStatus2int(Parameters.ReceiveStatus.FSync.GetStatus());
-
-    ETypeRxStatus soundCardStatusI = Parameters.ReceiveStatus.InterfaceI.GetStatus();
-    ETypeRxStatus soundCardStatusO = Parameters.ReceiveStatus.InterfaceO.GetStatus();
-    int inter = ETypeRxStatus2int(soundCardStatusO == NOT_PRESENT ||
-        (soundCardStatusI != NOT_PRESENT && soundCardStatusI != RX_OK) ? soundCardStatusI : soundCardStatusO);
-
-    _REAL rIFLevel = Parameters.GetIFSignalLevel();
-    _REAL rSNR = 0.0;
-    int iRobustness = -1;
-    int iBandwidth = -1;
-
-    int signal = (pDRMReceiver->GetAcquiState() == AS_WITH_SIGNAL);
-
-    // Extended parameters (only available with signal)
-    int iInterleaver = -1;
-    int iSDCMode = -1;
-    int iMSCMode = -1;
-    int iProtLevelA = -1;
-    int iProtLevelB = -1;
-    int iNumAudioServices = 0;
-    int iNumDataServices = 0;
-    _REAL rBandwidthKHz = 0.0;
-
-    if (signal)
     {
-        rSNR = Parameters.GetSNR();
-        iRobustness = (int)Parameters.GetWaveMode();
-        iBandwidth = (int)Parameters.GetSpectrumOccup();
+        CParamLockGuard paramGuard(Parameters);
 
-        // Get extended parameters
-        iInterleaver = (int)Parameters.eSymbolInterlMode;
-        iSDCMode = (int)Parameters.eSDCCodingScheme;
-        iMSCMode = (int)Parameters.eMSCCodingScheme;
-        iProtLevelA = Parameters.MSCPrLe.iPartA;
-        iProtLevelB = Parameters.MSCPrLe.iPartB;
-        iNumAudioServices = Parameters.iNumAudioService;
-        iNumDataServices = Parameters.iNumDataService;
+        snap.bSignal = (Parameters.GetAcquiState() == AS_WITH_SIGNAL);
 
-        // Convert bandwidth index to kHz
-        rBandwidthKHz = GetBandwidthKHz(iBandwidth);
+        snap.msc = ETypeRxStatus2int(Parameters.ReceiveStatus.SLAudio.GetStatus());
+        snap.sdc = ETypeRxStatus2int(Parameters.ReceiveStatus.SDC.GetStatus());
+        snap.fac = ETypeRxStatus2int(Parameters.ReceiveStatus.FAC.GetStatus());
+        snap.timeSync = ETypeRxStatus2int(Parameters.ReceiveStatus.TSync.GetStatus());
+        snap.frame = ETypeRxStatus2int(Parameters.ReceiveStatus.FSync.GetStatus());
+
+        ETypeRxStatus soundCardStatusI = Parameters.ReceiveStatus.InterfaceI.GetStatus();
+        ETypeRxStatus soundCardStatusO = Parameters.ReceiveStatus.InterfaceO.GetStatus();
+        snap.inter = ETypeRxStatus2int(soundCardStatusO == NOT_PRESENT ||
+            (soundCardStatusI != NOT_PRESENT && soundCardStatusI != RX_OK)
+                ? soundCardStatusI : soundCardStatusO);
+
+        snap.rIFLevel = Parameters.GetIFSignalLevel();
+
+        snap.iYear = Parameters.iYear;
+        snap.iMonth = Parameters.iMonth;
+        snap.iDay = Parameters.iDay;
+        snap.iUTCHour = Parameters.iUTCHour;
+        snap.iUTCMin = Parameters.iUTCMin;
+        snap.bValidUTCOffsetAndSense = Parameters.bValidUTCOffsetAndSense;
+        snap.iUTCOff = Parameters.iUTCOff;
+        snap.iUTCSense = Parameters.iUTCSense;
+
+        snap.rDCFrequency = Parameters.GetDCFrequency();
+        snap.rSampleOffset = Parameters.rResampleOffset;
+        snap.rSampleRate = Parameters.GetSigSampleRate();
+
+        if (snap.bSignal)
+        {
+            snap.rSNR = Parameters.GetSNR();
+            snap.iRobustness = (int)Parameters.GetWaveMode();
+            snap.iBandwidth = (int)Parameters.GetSpectrumOccup();
+            snap.iInterleaver = (int)Parameters.eSymbolInterlMode;
+            snap.iSDCMode = (int)Parameters.eSDCCodingScheme;
+            snap.iMSCMode = (int)Parameters.eMSCCodingScheme;
+            snap.iProtLevelA = Parameters.MSCPrLe.iPartA;
+            snap.iProtLevelB = Parameters.MSCPrLe.iPartB;
+            snap.iNumAudioServices = Parameters.iNumAudioService;
+            snap.iNumDataServices = Parameters.iNumDataService;
+            snap.rBandwidthKHz = GetBandwidthKHz(snap.iBandwidth);
+
+            snap.rWMERMSC = Parameters.rWMERMSC;
+            snap.rMER = Parameters.rMER;
+            snap.rSigmaEstimate = Parameters.rSigmaEstimate;
+            snap.rMinDelay = Parameters.rMinDelay;
+            snap.rMaxDelay = Parameters.rMaxDelay;
+
+            const int iMaxServices = std::min(static_cast<int>(Parameters.Service.size()), MAX_NUM_SERVICES);
+            snap.vecServices.reserve(static_cast<size_t>(iMaxServices));
+            for (int i = 0; i < iMaxServices; i++)
+            {
+                const CService& service = Parameters.Service[i];
+                if (!service.IsActive())
+                    continue;
+
+                SServiceSnapshot s;
+                s.iServiceID = service.iServiceID;
+                s.strLabel = service.strLabel;
+                s.bIsAudio = (service.eAudDataFlag == CService::SF_AUDIO);
+                s.iAudioCoding = (int)service.AudioParam.eAudioCoding;
+                s.rBitrateKbps = Parameters.GetBitRateKbps(i, !s.bIsAudio);
+                s.eAudioMode = service.AudioParam.eAudioMode;
+                s.rPartABLenRat = s.bIsAudio ? Parameters.PartABLenRatio(i) : (_REAL) 0.0;
+                s.bTextFlag = service.AudioParam.bTextflag;
+                s.strTextMessage = service.AudioParam.strTextMessage;
+                s.strLanguageCode = service.strLanguageCode;
+                s.iLanguage = service.iLanguage;
+                s.iServiceDescr = service.iServiceDescr;
+                s.strCountryCode = service.strCountryCode;
+                snap.vecServices.push_back(std::move(s));
+
+                if (!s.bIsAudio &&
+                    service.DataParam.ePacketModInd == CDataParam::PM_PACKET_MODE &&
+                    service.DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+                    service.DataParam.iUserAppIdent == DAB_AT_JOURNALINE)
+                {
+                    snap.bHasJournalineService = true;
+                }
+            }
+        }
     }
 
-    // Build JSON string (Phase 2 - Complete version)
+    /* =====================================================================
+       Phase 2: With Parameters unlocked, query CDataDecoder once under its
+       leaf MediaStateMutex to fetch media flags + at most 1 pending object.
+       ===================================================================== */
+    CDataDecoder::CMediaBroadcastState mediaState;
+    if (snap.bSignal && pDataDecoder != nullptr)
+        pDataDecoder->CollectMediaBroadcastState(mediaState, bConsumePending);
+
+    if (pPoppedSerial != nullptr && mediaState.bHasPendingMedia)
+        *pPoppedSerial = mediaState.PendingObject.uiSerial;
+
+    /* =====================================================================
+       Phase 3: Completely lock-free Base64 encoding and JSON assembly.
+       ===================================================================== */
+    const time_t tNow = std::time(nullptr);
     std::ostringstream json;
     json << std::fixed << std::setprecision(1);
     json << "{";
-    json << "\"timestamp\":" << std::time(nullptr) << ",";
+    json << "\"timestamp\":" << tNow << ",";
 
     // DRM time information (from DRM transmission)
     json << "\"drm_time\":{";
 
-    if (Parameters.iYear == 0 && Parameters.iMonth == 0 && Parameters.iDay == 0 &&
-        Parameters.iUTCHour == 0 && Parameters.iUTCMin == 0)
+    if (snap.iYear == 0 && snap.iMonth == 0 && snap.iDay == 0 &&
+        snap.iUTCHour == 0 && snap.iUTCMin == 0)
     {
-        // No DRM time available
         json << "\"valid\":false";
     }
     else
     {
         json << "\"valid\":true,";
+        json << "\"year\":" << snap.iYear << ",";
+        json << "\"month\":" << snap.iMonth << ",";
+        json << "\"day\":" << snap.iDay << ",";
+        json << "\"hour\":" << snap.iUTCHour << ",";
+        json << "\"min\":" << snap.iUTCMin << ",";
 
-        // Raw DRM time fields (UTC time from DRM transmission)
-        json << "\"year\":" << Parameters.iYear << ",";
-        json << "\"month\":" << Parameters.iMonth << ",";
-        json << "\"day\":" << Parameters.iDay << ",";
-        json << "\"hour\":" << Parameters.iUTCHour << ",";
-        json << "\"min\":" << Parameters.iUTCMin << ",";
-
-        // UTC timestamp
-        struct tm timeinfo = {0};
-        timeinfo.tm_year = Parameters.iYear - 1900;
-        timeinfo.tm_mon = Parameters.iMonth - 1;
-        timeinfo.tm_mday = Parameters.iDay;
-        timeinfo.tm_hour = Parameters.iUTCHour;
-        timeinfo.tm_min = Parameters.iUTCMin;
+        struct tm timeinfo = {};
+        timeinfo.tm_year = snap.iYear - 1900;
+        timeinfo.tm_mon = snap.iMonth - 1;
+        timeinfo.tm_mday = snap.iDay;
+        timeinfo.tm_hour = snap.iUTCHour;
+        timeinfo.tm_min = snap.iUTCMin;
         timeinfo.tm_sec = 0;
 
 #ifdef _WIN32
@@ -386,26 +665,17 @@ std::string CStatusBroadcast::CollectStatusJSON()
 #endif
 
         if (drm_timestamp != -1)
-        {
             json << "\"timestamp\":" << drm_timestamp << ",";
-        }
         else
-        {
             json << "\"timestamp\":0,";
-        }
 
-        // Local time offset information (if available)
-        json << "\"has_local_offset\":" << (Parameters.bValidUTCOffsetAndSense ? "true" : "false");
+        json << "\"has_local_offset\":" << (snap.bValidUTCOffsetAndSense ? "true" : "false");
 
-        if (Parameters.bValidUTCOffsetAndSense)
+        if (snap.bValidUTCOffsetAndSense)
         {
-            // UTC offset in half-hour units (±0.5h resolution)
-            int offset_minutes = Parameters.iUTCOff * 30;
-            if (Parameters.iUTCSense == 1)
-            {
-                offset_minutes = -offset_minutes;  // Negative offset
-            }
-
+            int offset_minutes = snap.iUTCOff * 30;
+            if (snap.iUTCSense == 1)
+                offset_minutes = -offset_minutes;
             json << ",\"offset_min\":" << offset_minutes;
         }
     }
@@ -414,50 +684,38 @@ std::string CStatusBroadcast::CollectStatusJSON()
 
     // Status indicators
     json << "\"status\":{";
-    json << "\"io\":" << inter << ",";
-    json << "\"time\":" << timeSync << ",";
-    json << "\"frame\":" << frame << ",";
-    json << "\"fac\":" << fac << ",";
-    json << "\"sdc\":" << sdc << ",";
-    json << "\"msc\":" << msc;
+    json << "\"io\":" << snap.inter << ",";
+    json << "\"time\":" << snap.timeSync << ",";
+    json << "\"frame\":" << snap.frame << ",";
+    json << "\"fac\":" << snap.fac << ",";
+    json << "\"sdc\":" << snap.sdc << ",";
+    json << "\"msc\":" << snap.msc;
     json << "},";
 
     // Signal quality
     json << "\"signal\":{";
-    json << "\"if_level_db\":" << rIFLevel << ",";
-    json << "\"snr_db\":" << rSNR;
+    json << "\"if_level_db\":" << snap.rIFLevel << ",";
+    json << "\"snr_db\":" << snap.rSNR;
 
-    // Extended signal quality parameters (only with signal)
-    if (signal)
+    if (snap.bSignal)
     {
-        // WMER (Weighted Modulation Error Ratio) - MSC quality indicator
-        if (Parameters.rWMERMSC >= 0.0)
-        {
-            json << ",\"wmer_db\":" << Parameters.rWMERMSC;
-        }
+        if (snap.rWMERMSC >= 0.0)
+            json << ",\"wmer_db\":" << snap.rWMERMSC;
 
-        // MER (Modulation Error Ratio) - MSC quality indicator
-        if (Parameters.rMER >= 0.0)
-        {
-            json << ",\"mer_db\":" << Parameters.rMER;
-        }
+        if (snap.rMER >= 0.0)
+            json << ",\"mer_db\":" << snap.rMER;
 
-        // Doppler frequency estimate (Hz) - channel variation speed
-        if (Parameters.rSigmaEstimate >= 0.0)
+        if (snap.rSigmaEstimate >= 0.0)
         {
-            json << ",\"doppler_hz\":" << std::setprecision(2) << Parameters.rSigmaEstimate;
+            json << ",\"doppler_hz\":" << std::setprecision(2) << snap.rSigmaEstimate;
             json << std::setprecision(1);
         }
 
-        // Delay spread (ms) - multipath propagation
-        if (Parameters.rMinDelay >= 0.0)
+        if (snap.rMinDelay >= 0.0)
         {
-            json << ",\"delay_min_ms\":" << std::setprecision(2) << Parameters.rMinDelay;
-
-            if (Parameters.rMaxDelay >= 0.0)
-            {
-                json << ",\"delay_max_ms\":" << std::setprecision(2) << Parameters.rMaxDelay;
-            }
+            json << ",\"delay_min_ms\":" << std::setprecision(2) << snap.rMinDelay;
+            if (snap.rMaxDelay >= 0.0)
+                json << ",\"delay_max_ms\":" << std::setprecision(2) << snap.rMaxDelay;
             json << std::setprecision(1);
         }
     }
@@ -466,288 +724,171 @@ std::string CStatusBroadcast::CollectStatusJSON()
 
     // Frequency parameters
     json << "\"frequency\":{";
-    json << "\"dc_offset_hz\":" << std::setprecision(2) << Parameters.GetDCFrequency();
+    json << "\"dc_offset_hz\":" << std::setprecision(2) << snap.rDCFrequency;
 
-    _REAL rSampleOffset = Parameters.rResampleOffset;
-    _REAL rSampleRate = Parameters.GetSigSampleRate();
-    int iSampleOffsetPPM = (rSampleRate > 0) ? (int)(rSampleOffset / rSampleRate * 1e6) : 0;
+    int iSampleOffsetPPM = (snap.rSampleRate > 0)
+        ? (int)(snap.rSampleOffset / snap.rSampleRate * 1e6) : 0;
 
-    json << ",\"sample_offset_hz\":" << std::setprecision(2) << rSampleOffset;
+    json << ",\"sample_offset_hz\":" << std::setprecision(2) << snap.rSampleOffset;
     json << ",\"sample_offset_ppm\":" << iSampleOffsetPPM;
     json << std::setprecision(1);
     json << "}";
 
-    if (signal)
+    if (snap.bSignal)
     {
-        // DRM mode parameters
         json << ",\"mode\":{";
-        json << "\"robustness\":" << iRobustness << ",";
-        json << "\"bandwidth\":" << iBandwidth << ",";
-        json << "\"bandwidth_khz\":" << std::setprecision(1) << rBandwidthKHz << ",";
-        json << "\"interleaver\":" << iInterleaver;
+        json << "\"robustness\":" << snap.iRobustness << ",";
+        json << "\"bandwidth\":" << snap.iBandwidth << ",";
+        json << "\"bandwidth_khz\":" << std::setprecision(1) << snap.rBandwidthKHz << ",";
+        json << "\"interleaver\":" << snap.iInterleaver;
         json << "},";
 
-        // Coding and protection
         json << "\"coding\":{";
-        json << "\"sdc_qam\":" << iSDCMode << ",";
-        json << "\"msc_qam\":" << iMSCMode << ",";
-        json << "\"protection_a\":" << iProtLevelA << ",";
-        json << "\"protection_b\":" << iProtLevelB;
+        json << "\"sdc_qam\":" << snap.iSDCMode << ",";
+        json << "\"msc_qam\":" << snap.iMSCMode << ",";
+        json << "\"protection_a\":" << snap.iProtLevelA << ",";
+        json << "\"protection_b\":" << snap.iProtLevelB;
         json << "},";
 
-        // Service counts
         json << "\"services\":{";
-        json << "\"audio\":" << iNumAudioServices << ",";
-        json << "\"data\":" << iNumDataServices;
+        json << "\"audio\":" << snap.iNumAudioServices << ",";
+        json << "\"data\":" << snap.iNumDataServices;
         json << "}";
 
-        // Service details array
         json << ",\"service_list\":[";
-        bool bFirstService = true;
-        for (int i = 0; i < MAX_NUM_SERVICES; i++)
+        for (size_t i = 0; i < snap.vecServices.size(); i++)
         {
-            CService service = Parameters.Service[i];
-            if (service.IsActive())
+            const SServiceSnapshot& service = snap.vecServices[i];
+            if (i > 0)
+                json << ",";
+
+            json << "{";
+            json << "\"id\":\"" << std::hex << std::uppercase << service.iServiceID << std::dec << "\",";
+            json << "\"label\":\"" << EscapeJSON(service.strLabel) << "\",";
+            json << "\"is_audio\":" << (service.bIsAudio ? "true" : "false") << ",";
+
+            if (service.bIsAudio)
             {
-                if (!bFirstService) json << ",";
-                bFirstService = false;
+                json << "\"audio_coding\":" << service.iAudioCoding << ",";
+                json << std::setprecision(2);
+                json << "\"bitrate_kbps\":" << service.rBitrateKbps;
+                json << std::setprecision(1);
 
-                json << "{";
-                json << "\"id\":\"" << std::hex << std::uppercase << service.iServiceID << std::dec << "\",";
-                json << "\"label\":\"" << EscapeJSON(service.strLabel) << "\",";
-                json << "\"is_audio\":" << (service.eAudDataFlag == CService::SF_AUDIO ? "true" : "false") << ",";
-
-                if (service.eAudDataFlag == CService::SF_AUDIO)
+                json << ",\"audio_mode\":";
+                switch (service.eAudioMode)
                 {
-                    json << "\"audio_coding\":" << (int)service.AudioParam.eAudioCoding << ",";
-                    json << std::setprecision(2);
-                    json << "\"bitrate_kbps\":" << Parameters.GetBitRateKbps(i, false);
-                    json << std::setprecision(1);
+                case CAudioParam::AM_MONO:
+                    json << "\"Mono\"";
+                    break;
+                case CAudioParam::AM_STEREO:
+                    json << "\"Stereo\"";
+                    break;
+                case CAudioParam::AM_P_STEREO:
+                    json << "\"P-Stereo\"";
+                    break;
+                default:
+                    json << "\"Unknown\"";
+                    break;
+                }
 
-                    // Audio mode (Mono/Stereo/P-Stereo)
-                    json << ",\"audio_mode\":";
-                    switch (service.AudioParam.eAudioMode)
-                    {
-                    case CAudioParam::AM_MONO:
-                        json << "\"Mono\"";
-                        break;
-                    case CAudioParam::AM_STEREO:
-                        json << "\"Stereo\"";
-                        break;
-                    case CAudioParam::AM_P_STEREO:
-                        json << "\"P-Stereo\"";
-                        break;
-                    default:
-                        json << "\"Unknown\"";
-                        break;
-                    }
-
-                    // Protection mode (EEP/UEP)
-                    _REAL rPartABLenRat = Parameters.PartABLenRatio(i);
-                    if (rPartABLenRat != (_REAL) 0.0)
-                    {
-                        // UEP mode with percentage
-                        json << ",\"protection_mode\":\"UEP\"";
-                        json << ",\"protection_percent\":" << std::setprecision(1) << (rPartABLenRat * 100.0);
-                    }
-                    else
-                    {
-                        // EEP mode
-                        json << ",\"protection_mode\":\"EEP\"";
-                    }
-
-                    // Text message if available
-                    if (service.AudioParam.bTextflag && !service.AudioParam.strTextMessage.empty())
-                    {
-                        json << ",\"text\":\"" << EscapeJSON(service.AudioParam.strTextMessage) << "\"";
-                    }
-
-                    // Language information (audio services only)
-                    const std::string& strLangCode = service.strLanguageCode;
-                    if (!strLangCode.empty() && strLangCode != "---")
-                    {
-                        // SDC language (ISO 639-2, 3-letter code) - preferred
-                        json << ",\"language\":{";
-                        json << "\"code\":\"" << strLangCode << "\",";
-                        json << "\"name\":\"" << EscapeJSON(GetISOLanguageName(strLangCode)) << "\"";
-                        json << "}";
-                    }
-                    else if (service.iLanguage > 0 && service.iLanguage < LEN_TABLE_LANGUAGE_CODE)
-                    {
-                        // FAC language (0-15) - fallback
-                        json << ",\"language\":{";
-                        json << "\"fac_id\":" << service.iLanguage << ",";
-                        json << "\"name\":\"" << EscapeJSON(strTableLanguageCode[service.iLanguage]) << "\"";
-                        json << "}";
-                    }
-
-                    // Program type (audio services only)
-                    if (service.iServiceDescr > 0 && service.iServiceDescr < LEN_TABLE_PROG_TYPE_CODE)
-                    {
-                        json << ",\"program_type\":{";
-                        json << "\"id\":" << service.iServiceDescr << ",";
-                        json << "\"name\":\"" << EscapeJSON(strTableProgTypCod[service.iServiceDescr]) << "\"";
-                        json << "}";
-                    }
+                if (service.rPartABLenRat != (_REAL) 0.0)
+                {
+                    json << ",\"protection_mode\":\"UEP\"";
+                    json << ",\"protection_percent\":" << std::setprecision(1) << (service.rPartABLenRat * 100.0);
                 }
                 else
                 {
-                    json << std::setprecision(2);
-                    json << "\"bitrate_kbps\":" << Parameters.GetBitRateKbps(i, true);
-                    json << std::setprecision(1);
+                    json << ",\"protection_mode\":\"EEP\"";
                 }
 
-                // Country code (both audio and data services)
-                const std::string& strCntryCode = service.strCountryCode;
-                if (!strCntryCode.empty() && strCntryCode != "--")
+                if (service.bTextFlag && !service.strTextMessage.empty())
                 {
-                    json << ",\"country\":{";
-                    json << "\"code\":\"" << strCntryCode << "\",";
-                    json << "\"name\":\"" << EscapeJSON(GetISOCountryName(strCntryCode)) << "\"";
+                    json << ",\"text\":\"" << EscapeJSON(service.strTextMessage) << "\"";
+                }
+
+                if (!service.strLanguageCode.empty() && service.strLanguageCode != "---")
+                {
+                    json << ",\"language\":{";
+                    json << "\"code\":\"" << EscapeJSON(service.strLanguageCode) << "\",";
+                    json << "\"name\":\"" << EscapeJSON(GetISOLanguageName(service.strLanguageCode)) << "\"";
+                    json << "}";
+                }
+                else if (service.iLanguage > 0 && service.iLanguage < LEN_TABLE_LANGUAGE_CODE)
+                {
+                    json << ",\"language\":{";
+                    json << "\"fac_id\":" << service.iLanguage << ",";
+                    json << "\"name\":\"" << EscapeJSON(strTableLanguageCode[service.iLanguage]) << "\"";
                     json << "}";
                 }
 
+                if (service.iServiceDescr > 0 && service.iServiceDescr < LEN_TABLE_PROG_TYPE_CODE)
+                {
+                    json << ",\"program_type\":{";
+                    json << "\"id\":" << service.iServiceDescr << ",";
+                    json << "\"name\":\"" << EscapeJSON(strTableProgTypCod[service.iServiceDescr]) << "\"";
+                    json << "}";
+                }
+            }
+            else
+            {
+                json << std::setprecision(2);
+                json << "\"bitrate_kbps\":" << service.rBitrateKbps;
+                json << std::setprecision(1);
+            }
+
+            if (!service.strCountryCode.empty() && service.strCountryCode != "--")
+            {
+                json << ",\"country\":{";
+                json << "\"code\":\"" << EscapeJSON(service.strCountryCode) << "\",";
+                json << "\"name\":\"" << EscapeJSON(GetISOCountryName(service.strCountryCode)) << "\"";
                 json << "}";
             }
+
+            json << "}";
         }
         json << "]";
     }
 
-    // Media availability and payloads
+    // Media availability flags
+    const bool bHasProgramGuide = snap.bSignal && (mediaState.bHasEpgApp || mediaState.bHasEpgSnapshot);
+    const bool bHasJournaline = snap.bSignal && (snap.bHasJournalineService || mediaState.bHasJournalineApp);
+    const bool bHasSlideshow = snap.bSignal && mediaState.bHasSlideshowApp;
+
     json << ",\"media\":{";
-
-    // Get DataDecoder instance
-    CDataDecoder* pDataDecoder = pDRMReceiver->GetDataDecoder();
-
-    bool bHasProgramGuide = false;
-    bool bHasJournaline = false;
-    bool bHasSlideshow = false;
-    bool bHasMediaContent = false;
-    std::ostringstream mediaContentJson;
-
-    /* Media flags and payloads are only meaningful while the receiver is
-       synchronised; without signal nothing is reported. */
-    if (signal)
-    {
-        // Journaline is only exposed as a signalling flag. Evaluate it from
-        // real packet-mode data services only (synchronous streams may carry
-        // stale DataParam fields). EPG, Slideshow and Journaline are DAB
-        // specification applications (DAB_AT_EPG=7, DAB_AT_MOTSLIDESHOW=2,
-        // DAB_AT_JOURNALINE=0x44A); the 5-bit FAC iServiceDescr values are
-        // not application identifiers and are never used here.
-        const int iMaxServices = std::min(static_cast<int>(Parameters.Service.size()), MAX_NUM_SERVICES);
-        for (int iServiceId = 0; iServiceId < iMaxServices; iServiceId++)
-        {
-            const CService& service = Parameters.Service[iServiceId];
-            if (!service.IsActive() || service.eAudDataFlag != CService::SF_DATA)
-                continue;
-            if (service.DataParam.ePacketModInd != CDataParam::PM_PACKET_MODE)
-                continue;
-            if (service.DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
-                service.DataParam.iUserAppIdent == DAB_AT_JOURNALINE)
-                bHasJournaline = true;
-        }
-
-        // Packet-mode applications registered from SDC type 5 entities are
-        // attached to the audio service stream and never appear in
-        // Parameters.Service[] as SF_DATA services. Ask the decoder for the
-        // application set it actually initialised (Journaline on CNR-1 6030
-        // kHz is such an application).
-        if (pDataDecoder != nullptr)
-            bHasJournaline = bHasJournaline ||
-                pDataDecoder->HasApplication(CDataDecoder::AT_JOURNALINE);
-
-        // Program guide availability comes from the SDC application set
-        // (available right after synchronisation) or from EPG MOT objects
-        // actually received (snapshots published by the data decoder). No
-        // destructive access of the decoder's consumer queue is involved.
-        // Slideshow is a signalled application, not "any picture object":
-        // station logos travel in the EPG / Broadcast Website carousel and
-        // must not light the Slideshow indicator (DecDRM reports no
-        // slideshow service for CNR-1 6030 kHz).
-        if (pDataDecoder != nullptr)
-        {
-            CMOTDABDec::CMediaSnapshot Epg, Picture;
-            pDataDecoder->GetMediaSnapshots(Epg, Picture);
-
-            bHasProgramGuide = Epg.bValid ||
-                pDataDecoder->HasEpgApplication();
-            bHasSlideshow = pDataDecoder->IsSlideshowApplication();
-
-            const time_t tNow = time(nullptr);
-
-            /* Drain one completed MOT object per status tick. Distinct
-               objects are queued in completion order, so several logo sizes
-               (or EIB + EHB) that complete in the same directory pass are
-               all delivered instead of only the last snapshot. */
-            CMOTDABDec::CMediaSnapshot Next;
-            while (pDataDecoder->PopPendingMedia(Next))
-            {
-                if (Next.bEpg)
-                {
-                    mediaContentJson << "\"program_guide\":{";
-                    mediaContentJson << "\"timestamp\":" << tNow;
-                    mediaContentJson << ",\"name\":\"" << JsonEscape(Next.strName) << "\"";
-                    mediaContentJson << ",\"description\":\"" << JsonEscape(Next.strContentDescription) << "\"";
-                    mediaContentJson << ",\"size\":" << Next.vecData.size();
-                    if (!Next.vecData.empty())
-                        mediaContentJson << ",\"data\":\""
-                            << Base64Encode(&Next.vecData[0], Next.vecData.size()) << "\"";
-                    mediaContentJson << "}";
-                    bHasMediaContent = true;
-                    break;
-                }
-                else
-                {
-                    // MOT picture object (station logo / BWS carousel), not a
-                    // MOT Slideshow application. Keep the payload key distinct
-                    // so consumers never infer a slideshow service from it.
-                    mediaContentJson << "\"logo\":{";
-                    mediaContentJson << "\"timestamp\":" << tNow;
-                    mediaContentJson << ",\"name\":\"" << JsonEscape(Next.strName) << "\"";
-                    mediaContentJson << ",\"mime\":\"" << JsonEscape(Next.strMimeType) << "\"";
-                    mediaContentJson << ",\"size\":" << Next.vecData.size();
-                    if (!Next.vecData.empty())
-                        mediaContentJson << ",\"data\":\""
-                            << Base64Encode(&Next.vecData[0], Next.vecData.size()) << "\"";
-                    mediaContentJson << "}";
-                    bHasMediaContent = true;
-                    break;
-                }
-            }
-        }
-    }
-
     json << "\"program_guide\":" << (bHasProgramGuide ? "true" : "false");
     json << ",\"journaline\":" << (bHasJournaline ? "true" : "false");
     json << ",\"slideshow\":" << (bHasSlideshow ? "true" : "false");
     json << "}";
 
-    // Append media_content section only if there's new content (ONE-TIME PUSH)
-    if (bHasMediaContent)
+    if (pReplayBaseJSON != nullptr && snap.bSignal)
+        *pReplayBaseJSON = json.str();
+
+    // Append media_content section only if a new object was popped (ONE-TIME PUSH)
+    if (snap.bSignal && mediaState.bHasPendingMedia)
     {
-        json << ",\"media_content\":{" << mediaContentJson.str() << "}";
+        json << ",\"media_content\":{"
+             << BuildMediaEntryJSON(mediaState.PendingObject, tNow, &JsonEscape, &Base64Encode)
+             << "}";
     }
 
     json << "}";
-
-    Parameters.Unlock();
 
     return json.str();
 }
 
 std::string CStatusBroadcast::Base64Encode(const unsigned char* data, size_t len)
 {
-    // 🛡️ SAFETY: Validate input pointer to prevent null pointer dereference
+    // Validate input pointer to prevent null pointer dereference
     if (data == nullptr || len == 0)
     {
-        return "";  // Return empty string for invalid input
+        return "";
     }
 
     static const char base64_chars[] =
         "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
 
     std::string ret;
+    ret.reserve(((len + 2) / 3) * 4);
     int i = 0;
     int j = 0;
     unsigned char char_array_3[3];

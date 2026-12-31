@@ -37,12 +37,19 @@ CDataDecoder::CDataDecoder ():iServPacketID (0), DoNotProcessData (true),
 	Journaline(*new CJournaline()),
 	Experiment(*new CExperiment()),
 	iOldJournalineServiceID (0),
+	MediaStateMutex(),
 	bSlideshowApp(false),
 	bEpgApp(false),
-	bInitConfigValid(false), bLastInitOK(false)
+	bJournalineApp(false),
+	bForceReinit(false),
+	bInitConfigValid(false), bLastInitOK(false),
+	iEPGService(-1), iEPGPacketID(-1)
 {
 		for(size_t i=0; i<MAX_NUM_PACK_PER_STREAM; i++)
+		{
 			eAppType[i] = AT_NOT_SUP;
+			eMediaAppType[i] = AT_NOT_SUP;
+		}
 }
 
 CDataDecoder::~CDataDecoder ()
@@ -227,8 +234,19 @@ CDataDecoder::ProcessDataInternal(CParameter & Parameters)
 						iCurSelDataServ < (int) Parameters.Service.size() &&
 						Parameters.Service[iCurSelDataServ].DataParam.iPacketID == iPacketID)
 					{
-						eAppType[iPacketID] =
-							GetAppType(Parameters.Service[iCurSelDataServ].DataParam);
+						const CDataParam& dp = Parameters.Service[iCurSelDataServ].DataParam;
+						eAppType[iPacketID] = GetAppType(dp);
+						CMutexLocker mediaLocker(MediaStateMutex);
+						eMediaAppType[iPacketID] = eAppType[iPacketID];
+						if (eAppType[iPacketID] == AT_JOURNALINE)
+							bJournalineApp = true;
+						if (dp.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+							dp.iUserAppIdent == DAB_AT_MOTSLIDESHOW)
+						{
+							bSlideshowApp = true;
+							MOTObject[iPacketID].SetPictureKind(
+								CMOTDABDec::CMediaSnapshot::MK_SLIDESHOW);
+						}
 					}
 				}
 
@@ -251,6 +269,7 @@ CDataDecoder::ProcessDataInternal(CParameter & Parameters)
 					break;
 
 				case AT_BROADCASTWEBSITE:	/* MOT Broadcast Web Site */
+				case AT_MOT_GENERIC:		/* Generic MOT packet carousel */
 					/* Packet unit decoding */
 					MOTObject[iPacketID].AddDataUnit(DataUnit[iPacketID].vecbiData);
 					break;
@@ -339,48 +358,54 @@ CDataDecoder::DecodeEPG(const CParameter & Parameters)
 void
 CDataDecoder::InitInternal(CParameter & Parameters)
 {
-	int iTotalNumInputBits;
-	int iTotalNumInputBytes;
-	int iCurDataStreamID;
-	int iCurSelDataServ;
+	int iTotalNumInputBits = 0;
+	int iTotalNumInputBytes = 0;
+	int iCurDataStreamID = STREAM_ID_NOT_USED;
+	int iCurSelDataServ = 0;
+	uint32_t iNewServID = 0;
+	CDataParam CurServiceDataParam;
+	std::vector<CService> ServicesCopy;
+	std::vector<CParameter::SDataApplication> Apps;
 
 	/* Init error flag */
 	DoNotProcessData = false;
 
-	/* Get current selected data service */
+	/* Copy all required configuration from Parameters under a single short
+	   lock, then immediately release Parameters before touching MediaStateMutex
+	   or MOT state. */
+	Parameters.Lock();
 	iCurSelDataServ = Parameters.GetCurSelDataService();
-
-	/* Get current data stream ID */
-	iCurDataStreamID =
-		Parameters.Service[iCurSelDataServ].DataParam.iStreamID;
-
-	/* Get number of total input bits (and bytes) for this module */
+	if (iCurSelDataServ >= 0 && iCurSelDataServ < (int) Parameters.Service.size())
+	{
+		CurServiceDataParam = Parameters.Service[iCurSelDataServ].DataParam;
+		iCurDataStreamID = CurServiceDataParam.iStreamID;
+		iServPacketID = CurServiceDataParam.iPacketID;
+		iNewServID = Parameters.Service[iCurSelDataServ].iServiceID;
+	}
+	else
+	{
+		iCurSelDataServ = 0;
+		iCurDataStreamID = STREAM_ID_NOT_USED;
+		iServPacketID = 0;
+	}
 	iTotalNumInputBits = Parameters.iNumDataDecoderBits;
 	iTotalNumInputBytes = iTotalNumInputBits / SIZEOF__BYTE;
-
-	/* Get the packet ID of the selected service */
-	iServPacketID =
-		Parameters.Service[iCurSelDataServ].DataParam.iPacketID;
-
-	/* Register every packet-mode application announced by SDC entity type 5.
-	   Broadcasters such as CNR1 attach EPG, Journaline and MOT Broadcast
-	   Website to an audio service's MSC stream while FAC reports 0 data
-	   services; keeping all of them by packet ID lets the MOT decoder see the
-	   EPG and logo files. */
-	Parameters.Lock();
-	const std::vector<CParameter::SDataApplication> Apps =
-		Parameters.GetDataApplications();
+	Apps = Parameters.GetDataApplications();
+	ServicesCopy = Parameters.Service;
 	Parameters.Unlock();
 
-	/* The SDC is a carousel: every successful block clears and refills the
-	   application list, and the receiver may call this init routine while a
-	   MOT data unit spanning several frames is being assembled. Build a
-	   signature of everything that affects packet decoding and keep the
-	   existing state machine when nothing changed. */
+	if (iServPacketID < 0 || iServPacketID >= MAX_NUM_PACK_PER_STREAM)
+		iServPacketID = 0;
+
+	/* Build a signature of everything that affects packet decoding on this
+	   stream and keep the existing MOT reassembly state when nothing changed. */
 	std::ostringstream cfg;
 	cfg << iCurSelDataServ << ':' << iCurDataStreamID << ':'
 	    << iTotalNumInputBytes << ':' << iServPacketID << ':'
-	    << Parameters.Service[iCurSelDataServ].DataParam.iPacketLen;
+	    << CurServiceDataParam.iPacketLen << ':'
+	    << (int) CurServiceDataParam.ePacketModInd << ':'
+	    << (int) CurServiceDataParam.eAppDomain << ':'
+	    << CurServiceDataParam.iUserAppIdent;
 	for (size_t i = 0; i < Apps.size(); i++)
 	{
 		const CDataParam& p = Apps[i].DataParam;
@@ -390,30 +415,30 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 		    << (int) p.ePacketModInd;
 	}
 	const std::string strConfig = cfg.str();
+	const bool bForced = bForceReinit.exchange(false);
 
-	if (bInitConfigValid)
+	if (!bForced && bInitConfigValid && strConfig == strInitConfig && bLastInitOK)
 	{
-		/* An empty list is a transient window between ClearDataApplications()
-		   and the type 5 entities of the current SDC block; do not tear down
-		   a working decoder for it. */
-		if (Apps.empty() || (strConfig == strInitConfig && bLastInitOK))
-		{
-			iInputBlockSize = iTotalNumInputBits;
-			return;
-		}
+		iInputBlockSize = iTotalNumInputBits;
+		return;
 	}
 
-	/* Genuine (re)configuration: reset the MOT state for the new station /
-	   stream / application set. */
+	/* Genuine (re)configuration: reset all per-packet application types and
+	   media state for the new station / stream / application set. */
 	bInitConfigValid = true;
 	strInitConfig = strConfig;
+
 	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
-		MOTObject[i].ResetMediaSnapshots();
+		eAppType[i] = AT_NOT_SUP;
+
+	CMOTDABDec::CMediaSnapshot::EMediaKind ePicKinds[MAX_NUM_PACK_PER_STREAM];
+	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+		ePicKinds[i] = CMOTDABDec::CMediaSnapshot::MK_LOGO;
 
 	iEPGService = -1;			/* no service */
 	iEPGPacketID = -1;
-	bSlideshowApp = false;
-	bEpgApp = false;
+	bool bNewSlideshowApp = false;
+	bool bNewEpgApp = false;
 
 	int iAppDataLen = 0;
 	for (size_t i = 0; i < Apps.size(); i++)
@@ -422,59 +447,60 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 		if (p.ePacketModInd != CDataParam::PM_PACKET_MODE ||
 			p.iStreamID == STREAM_ID_NOT_USED)
 			continue;
+		/* Only bind packet IDs and packet lengths belonging to the active MSC
+		   data stream so multi-stream broadcasts cannot clobber each other. */
+		if (p.iStreamID != iCurDataStreamID)
+			continue;
 		if (p.iPacketID < 0 || p.iPacketID >= MAX_NUM_PACK_PER_STREAM)
 			continue;
+
 		eAppType[p.iPacketID] = GetAppType(p);
-		/* EPG is signalled by DAB AppID 7, or by the 0x5E0 / 1504 MOT
-		   Broadcast Website / EPG carousel (DRM-domain application
-		   identifier 1504 carries the same value). Report the EPG from
-		   this signalling instead of waiting for the first complete MOT
-		   EPG object, which can take several minutes. */
-		if ((p.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
-		     (p.iUserAppIdent == DAB_AT_EPG || p.iUserAppIdent == 0x5E0)) ||
-		    (p.eAppDomain == CDataParam::AD_DRM_SPEC_APP &&
-		     p.iUserAppIdent == 1504))
-			bEpgApp = true;
-		/* A genuine slideshow application is signalled by DAB AppID 2 or
-		   DRM AppID 4. Generic MOT decoding of other DRM / Broadcast
-		   Website applications reuses AT_MOTSLIDESHOW as a decoder type,
-		   so eAppType alone must not be used for this flag. */
-		if ((p.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
-		     p.iUserAppIdent == DAB_AT_MOTSLIDESHOW) ||
-		    (p.eAppDomain == CDataParam::AD_DRM_SPEC_APP &&
-		     p.iUserAppIdent == 4))
-			bSlideshowApp = true;
+
+		/* Standard ETSI TS 101 756 EPG (DAB AppID 7). */
 		if (p.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
 			p.iUserAppIdent == DAB_AT_EPG)
 		{
+			bNewEpgApp = true;
 			iEPGService = Apps[i].iShortID;
 			iEPGPacketID = p.iPacketID;
 			eAppType[p.iPacketID] = AT_EPG;
 		}
+		/* Private compatibility for CNR-1 (6030 kHz) which carries its EPG and
+		   station logo MOT carousel under non-standard AppID 0x5E0 / 1504
+		   (reported by DecDRM as Other(1504)). Decoded via AT_MOT_GENERIC so
+		   it does not spoof standard Broadcast Website or Slideshow apps. */
+		else if ((p.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+		          p.iUserAppIdent == 0x5E0) ||
+		         (p.eAppDomain == CDataParam::AD_DRM_SPEC_APP &&
+		          p.iUserAppIdent == 1504))
+		{
+			bNewEpgApp = true;
+		}
+
+		/* Standard ETSI TS 101 968 MOT Slideshow (DAB AppID 2 only). */
+		if (p.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+			p.iUserAppIdent == DAB_AT_MOTSLIDESHOW)
+		{
+			bNewSlideshowApp = true;
+			ePicKinds[p.iPacketID] = CMOTDABDec::CMediaSnapshot::MK_SLIDESHOW;
+		}
+
 		if (iAppDataLen == 0 && p.iPacketLen > 0)
 			iAppDataLen = p.iPacketLen;
 	}
 
-	/* Init application type (will be overwritten by correct type later */
-	if (Apps.empty())
-		eAppType[iServPacketID] = AT_NOT_SUP;
-
-	/* Check, if service is activated. Also, only packet services can be
-	   decoded */
-	if (((iCurDataStreamID != STREAM_ID_NOT_USED) &&
-		(Parameters.Service[iCurSelDataServ].DataParam.
-		 ePacketModInd == CDataParam::PM_PACKET_MODE)) || (iAppDataLen > 0))
+	/* Check if service is activated and uses packet mode on a valid stream. */
+	if ((iCurDataStreamID != STREAM_ID_NOT_USED) &&
+		(CurServiceDataParam.ePacketModInd == CDataParam::PM_PACKET_MODE))
 	{
-		/* Calculate total packet size. DRM standard: packet length: this
-		   field indicates the length in bytes of the data field of each
-		   packet specified as an unsigned binary number (the total packet
-		   length is three bytes longer as it includes the header and CRC
-		   fields) */
-		iTotalPacketSize = iAppDataLen > 0 ? iAppDataLen + 3 :
-			Parameters.Service[iCurSelDataServ].DataParam.iPacketLen + 3;
+		/* Calculate total packet size. DRM standard: packet length indicates
+		   the length in bytes of the data field of each packet (the total
+		   packet length is three bytes longer for header + 16-bit CRC). */
+		iTotalPacketSize = (iAppDataLen > 0 ? iAppDataLen :
+			CurServiceDataParam.iPacketLen) + 3;
 
 		/* Check total packet size, could be wrong due to wrong SDC */
-		if ((iTotalPacketSize <= 0) ||
+		if ((iTotalPacketSize <= 3) ||
 			(iTotalPacketSize > iTotalNumInputBytes))
 		{
 			/* Set error flag */
@@ -483,32 +509,69 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 		else
 		{
 			/* Maximum number of bits for the data part in a packet
-			   ("- 3" because two bits for CRC and one for the header) */
+			   ("- 3" because two bytes for CRC and one for the header) */
 			iMaxPacketDataSize = (iTotalPacketSize - 3) * SIZEOF__BYTE;
 
 			/* Number of data packets in one data block */
 			iNumDataPackets = iTotalNumInputBytes / iTotalPacketSize;
 
 			if (Apps.empty())
-				eAppType[iServPacketID] =
-					GetAppType(Parameters.Service[iCurSelDataServ].DataParam);
-
-			/* Check, if service ID of Journaline application has
-			   changed, that indicates that a new transmission is
-			   received -> reset decoder in this case. Otherwise
-			   use old buffer. That ensures that the decoder keeps
-			   old data in buffer when synchronization was lost for
-			   a short time */
-			const uint32_t iNewServID = Parameters.Service[iCurSelDataServ].iServiceID;
-
-			if((eAppType[iServPacketID]==AT_JOURNALINE) && (iOldJournalineServiceID != iNewServID))
 			{
+				eAppType[iServPacketID] = GetAppType(CurServiceDataParam);
+				if (CurServiceDataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+					CurServiceDataParam.iUserAppIdent == DAB_AT_MOTSLIDESHOW)
+				{
+					bNewSlideshowApp = true;
+					ePicKinds[iServPacketID] = CMOTDABDec::CMediaSnapshot::MK_SLIDESHOW;
+				}
+				else if ((CurServiceDataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+				          (CurServiceDataParam.iUserAppIdent == DAB_AT_EPG ||
+				           CurServiceDataParam.iUserAppIdent == 0x5E0)) ||
+				         (CurServiceDataParam.eAppDomain == CDataParam::AD_DRM_SPEC_APP &&
+				          CurServiceDataParam.iUserAppIdent == 1504))
+				{
+					bNewEpgApp = true;
+				}
 
-				// Problem: if two different services point to the same stream, they have different
-				// IDs and the Journaline is reset! TODO: fix this problem...
+				/* Fallback scan of service-level DataParam entries on the same
+				   active stream when SDC type 5 application list is empty. */
+				for (int i = 0; i < (int) ServicesCopy.size(); i++)
+				{
+					const CService& s = ServicesCopy[i];
+					if (!s.IsActive() ||
+						s.DataParam.ePacketModInd != CDataParam::PM_PACKET_MODE ||
+						s.DataParam.iStreamID != iCurDataStreamID)
+						continue;
+					const int iPacketID = s.DataParam.iPacketID;
+					if (iPacketID < 0 || iPacketID >= MAX_NUM_PACK_PER_STREAM)
+						continue;
+					if (s.DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+						s.DataParam.iUserAppIdent == DAB_AT_EPG)
+					{
+						iEPGService = i;
+						iEPGPacketID = iPacketID;
+						eAppType[iPacketID] = AT_EPG;
+						bNewEpgApp = true;
+					}
+					else if (s.DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+						s.DataParam.iUserAppIdent == DAB_AT_MOTSLIDESHOW)
+					{
+						eAppType[iPacketID] = AT_MOTSLIDESHOW;
+						bNewSlideshowApp = true;
+						ePicKinds[iPacketID] = CMOTDABDec::CMediaSnapshot::MK_SLIDESHOW;
+					}
+					else if (s.DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+						s.DataParam.iUserAppIdent == DAB_AT_JOURNALINE)
+					{
+						eAppType[iPacketID] = AT_JOURNALINE;
+					}
+				}
+			}
 
-				/* Reset Journaline decoder and store the new service
-				   ID number */
+			/* Reset Journaline whenever any packet ID carries Journaline and
+			   the service ID has changed. */
+			if (HasLocalApplication(AT_JOURNALINE) && (iOldJournalineServiceID != iNewServID))
+			{
 				Journaline.Reset();
 				iOldJournalineServiceID = iNewServID;
 			}
@@ -527,29 +590,29 @@ CDataDecoder::InitInternal(CParameter & Parameters)
 		}
 	}
 	else
+	{
 		DoNotProcessData = true;
+	}
+
+	/* Publish the updated application flags and reset MOT snapshots atomically
+	   under MediaStateMutex. */
+	const bool bHasJournalineLocal = !DoNotProcessData && HasLocalApplication(AT_JOURNALINE);
+	{
+		CMutexLocker mediaLocker(MediaStateMutex);
+		bEpgApp = !DoNotProcessData && bNewEpgApp;
+		bSlideshowApp = !DoNotProcessData && bNewSlideshowApp;
+		bJournalineApp = bHasJournalineLocal;
+		for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+		{
+			eMediaAppType[i] = DoNotProcessData ? AT_NOT_SUP : eAppType[i];
+			MOTObject[i].ResetMediaSnapshots();
+			MOTObject[i].SetPictureKind(ePicKinds[i]);
+		}
+	}
 
 	/* Set input block size */
 	iInputBlockSize = iTotalNumInputBits;
 	bLastInitOK = !DoNotProcessData;
-
-	/* look for EPG from service-level parameters when SDC type 5 was absent */
-	if (Apps.empty())
-	for (int i = 0; i < (int) Parameters.Service.size(); i++)
-	{
-		if ((Parameters.Service[i].DataParam.eAppDomain ==
-			 CDataParam::AD_DAB_SPEC_APP)
-			&& (Parameters.Service[i].DataParam.iUserAppIdent == DAB_AT_EPG))
-		{
-			const int iPacketID = Parameters.Service[i].DataParam.iPacketID;
-			if (iPacketID < 0 || iPacketID >= MAX_NUM_PACK_PER_STREAM)
-				continue;
-			iEPGService = i;
-			iEPGPacketID = iPacketID;
-			eAppType[iEPGPacketID] = AT_EPG;
-			//cerr << "EPG packet id " << iEPGPacketID << endl;
-		}
-	}
 }
 
 bool
@@ -604,18 +667,16 @@ bool
 	Epg = CMOTDABDec::CMediaSnapshot();
 	Picture = CMOTDABDec::CMediaSnapshot();
 
-	/* Serialise against ProcessDataInternal()/AddDataUnit() */
-	Lock();
+	CMutexLocker locker(MediaStateMutex);
 	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
 	{
 		CMOTDABDec::CMediaSnapshot E, P;
 		MOTObject[i].GetMediaSnapshots(E, P);
 		if (E.bValid && (!Epg.bValid || E.uiSerial > Epg.uiSerial))
-			Epg = E;
+			Epg = std::move(E);
 		if (P.bValid && (!Picture.bValid || P.uiSerial > Picture.uiSerial))
-			Picture = P;
+			Picture = std::move(P);
 	}
-	Unlock();
 
 	return Epg.bValid || Picture.bValid;
 }
@@ -625,7 +686,7 @@ bool
 {
 	Snapshot = CMOTDABDec::CMediaSnapshot();
 
-	Lock();
+	CMutexLocker locker(MediaStateMutex);
 	int iBest = -1;
 	unsigned long long uiBestSerial = 0;
 	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
@@ -641,9 +702,80 @@ bool
 	}
 	if (iBest >= 0)
 		MOTObject[iBest].PopPendingMedia(Snapshot);
-	Unlock();
 
 	return Snapshot.bValid;
+}
+
+void
+	CDataDecoder::CollectMediaBroadcastState(CMediaBroadcastState & State,
+											 bool bConsumePending)
+{
+	State = CMediaBroadcastState();
+
+	CMutexLocker locker(MediaStateMutex);
+	State.bHasEpgApp = bEpgApp;
+	State.bHasSlideshowApp = bSlideshowApp;
+	State.bHasJournalineApp = bJournalineApp;
+
+	int iBest = -1;
+	unsigned long long uiBestSerial = 0;
+	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+	{
+		if (MOTObject[i].HasEpgSnapshot())
+			State.bHasEpgSnapshot = true;
+
+		if (bConsumePending && MOTObject[i].HasPendingMedia())
+		{
+			const unsigned long long uiSerial = MOTObject[i].PeekPendingMediaSerial();
+			if (iBest < 0 || uiSerial < uiBestSerial)
+			{
+				iBest = i;
+				uiBestSerial = uiSerial;
+			}
+		}
+	}
+
+	if (bConsumePending && iBest >= 0)
+		State.bHasPendingMedia = MOTObject[iBest].PopPendingMedia(State.PendingObject);
+}
+
+void
+	CDataDecoder::ResetMediaState()
+{
+	bForceReinit.store(true);
+	CMutexLocker locker(MediaStateMutex);
+	bSlideshowApp = false;
+	bEpgApp = false;
+	bJournalineApp = false;
+	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+	{
+		eMediaAppType[i] = AT_NOT_SUP;
+		MOTObject[i].ResetMediaSnapshots();
+	}
+}
+
+bool
+	CDataDecoder::IsSlideshowApplication() const
+{
+	CMutexLocker locker(MediaStateMutex);
+	return bSlideshowApp;
+}
+
+bool
+	CDataDecoder::HasEpgApplication() const
+{
+	CMutexLocker locker(MediaStateMutex);
+	return bEpgApp;
+}
+
+bool
+	CDataDecoder::HasApplication(EAppType eType) const
+{
+	CMutexLocker locker(MediaStateMutex);
+	for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+		if (eMediaAppType[i] == eType)
+			return true;
+	return false;
 }
 
 void
@@ -652,9 +784,8 @@ CDataDecoder::GetNews(const int iObjID, CNews & News)
 	/* Lock resources */
 	Lock();
 
-	/* Check if data service is Journaline application */
-	if ((DoNotProcessData == false)
-		&& (eAppType[iServPacketID] == AT_JOURNALINE))
+	/* Check if any active packet ID carries Journaline */
+	if ((DoNotProcessData == false) && HasLocalApplication(AT_JOURNALINE))
 	{
 		Journaline.GetNews(iObjID, News);
 	}
@@ -699,10 +830,10 @@ CDataDecoder::EAppType CDataDecoder::GetAppType(const CDataParam& DataParam)
 			eAppType  = AT_EPG;
 			break;
 
-		case 0x5E0:		/* MOT Broadcast Website / EPG logo carousel
-				   (DRM-specific user application identifier, see
-				   DecDRM "Other(1504)") */
-			eAppType = AT_BROADCASTWEBSITE;
+		case 0x5E0:		/* Private CNR-1 EPG / logo MOT carousel (1504,
+				   reported by DecDRM as "Other(1504)"). Decode via generic MOT
+				   so Qt BWSViewer and standard Slideshow flags are unaffected. */
+			eAppType = AT_MOT_GENERIC;
 			break;
 
 		case DAB_AT_JAVA:
@@ -721,12 +852,11 @@ CDataDecoder::EAppType CDataDecoder::GetAppType(const CDataParam& DataParam)
 	}
 	else if (DataParam.eAppDomain == CDataParam::AD_DRM_SPEC_APP)
 	{
-		/* DRM-specific data applications are carried in a MOT carousel as
-		   well. Decode them as generic MOT objects and classify the actual
-		   content (EPG, image, ...) from the MOT header / payload instead
-		   of interpreting DRM-domain application identifiers as FAC
-		   service descriptors. */
-		eAppType = AT_MOTSLIDESHOW;
+		/* DRM-TMC (AppID 0x0000) is not a MOT carousel; leave unsupported.
+		   Other DRM-specific applications that carry MOT carousels are decoded
+		   as AT_MOT_GENERIC (never mislabeled as AT_MOTSLIDESHOW). */
+		if (DataParam.iUserAppIdent != 0x0000)
+			eAppType = AT_MOT_GENERIC;
 	}
 	return eAppType;
 }
