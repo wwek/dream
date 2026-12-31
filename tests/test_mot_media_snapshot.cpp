@@ -17,19 +17,23 @@
 #include "../src/datadecoding/DABMOT.h"
 #include "../src/datadecoding/DataDecoder.h"
 #include "../src/util/CRC.h"
+#include "../src/util/Settings.h"
 
 #include <atomic>
 #include <cassert>
 #include <cstdio>
 #include <cstring>
+#include <fcntl.h>
 #include <iostream>
 #include <string>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <thread>
 #include <unistd.h>
 #include <vector>
 
 /* Minimal CDRMReceiver test hooks referenced by Parameter.cpp */
+static std::atomic<int> g_iInitsForAudParamCount(0);
 static std::atomic<int> g_iInitsForDataParamCount(0);
 
 void CDRMReceiver::InitsForWaveMode() {}
@@ -37,7 +41,7 @@ void CDRMReceiver::InitsForSpectrumOccup() {}
 void CDRMReceiver::InitsForMSC() {}
 void CDRMReceiver::InitsForMSCDemux() {}
 void CDRMReceiver::InitsForNoDecBitsSDC() {}
-void CDRMReceiver::InitsForAudParam() {}
+void CDRMReceiver::InitsForAudParam() { g_iInitsForAudParamCount.fetch_add(1); }
 void CDRMReceiver::InitsForDataParam() { g_iInitsForDataParamCount.fetch_add(1); }
 void CDRMReceiver::InitsForInterlDepth() {}
 void CDRMReceiver::InitsForMSCCodSche() {}
@@ -893,7 +897,178 @@ static void test_sdc_receive_and_parameter_lifecycle()
     }
 }
 
-/* 6. Non-Qt CMutex real locking + TSAN concurrent stress test (zero races, zero deadlocks) */
+/* Test subclass exposing protected ParseArguments on CSettings */
+class CTestSettings : public CSettings
+{
+public:
+    void Parse(int argc, char** argv)
+    {
+        ParseArguments(argc, argv);
+    }
+};
+
+static int RunSettingsParseExpectExit(const std::vector<std::string>& args)
+{
+    std::fflush(stdout);
+    std::fflush(stderr);
+    pid_t pid = fork();
+    if (pid == 0)
+    {
+        int devnull = open("/dev/null", O_WRONLY);
+        if (devnull >= 0)
+        {
+            dup2(devnull, STDERR_FILENO);
+            close(devnull);
+        }
+        std::vector<std::string> owned = args;
+        std::vector<char*> argv;
+        for (size_t i = 0; i < owned.size(); ++i)
+            argv.push_back(&owned[i][0]);
+        CTestSettings s;
+        s.Parse(static_cast<int>(argv.size()), &argv[0]);
+        _exit(0);
+    }
+    int status = 0;
+    if (pid < 0 || waitpid(pid, &status, 0) < 0)
+        return -1;
+    return WIFEXITED(status) ? WEXITSTATUS(status) : -1;
+}
+
+/* 6. --audio-service CLI parsing, UsageArguments help text, and CParameter lifecycle */
+static void test_audio_service_cli_and_lifecycle()
+{
+    std::cout << "[TEST] test_audio_service_cli_and_lifecycle" << std::endl;
+
+    /* 6a. Valid --audio-service 1..4 parsing & 1-based -> 0-based mapping */
+    for (int iSvc = 1; iSvc <= MAX_NUM_SERVICES; ++iSvc)
+    {
+        std::string prog = "dream";
+        std::string opt = "--audio-service";
+        std::string val = std::to_string(iSvc);
+        char* argv[] = { &prog[0], &opt[0], &val[0] };
+
+        CTestSettings s;
+        s.Parse(3, argv);
+        const int iParsed = s.Get("Receiver", "audioservice", 1);
+        EXPECT_EQ(iParsed, iSvc);
+
+        CParameter Param;
+        Param.SetDefaultAudioService(iParsed - 1);
+        EXPECT_EQ(Param.GetDefaultAudioService(), iSvc - 1);
+        EXPECT_EQ(Param.GetCurSelAudioService(), iSvc - 1);
+    }
+
+    /* 6b. Default without --audio-service and explicit CLI overriding INI value */
+    {
+        std::string prog = "dream";
+        char* argvDefault[] = { &prog[0] };
+        CTestSettings sDefault;
+        sDefault.Parse(1, argvDefault);
+        EXPECT_EQ(sDefault.Get("Receiver", "audioservice", 1), 1);
+
+        std::string opt = "--audio-service";
+        std::string val = "2";
+        char* argvOverride[] = { &prog[0], &opt[0], &val[0] };
+        CTestSettings sOverride;
+        sOverride.Put("Receiver", "audioservice", 4);
+        sOverride.Parse(3, argvOverride);
+        EXPECT_EQ(sOverride.Get("Receiver", "audioservice", 1), 2);
+    }
+
+    /* 6c. Out-of-range and invalid arguments are rejected with exit code 1 */
+    EXPECT_EQ(RunSettingsParseExpectExit({"dream", "--audio-service", "0"}), 1);
+    EXPECT_EQ(RunSettingsParseExpectExit({"dream", "--audio-service", "5"}), 1);
+    EXPECT_EQ(RunSettingsParseExpectExit({"dream", "--audio-service", "-1"}), 1);
+    EXPECT_EQ(RunSettingsParseExpectExit({"dream", "--audio-service", "2.5"}), 1);
+    EXPECT_EQ(RunSettingsParseExpectExit({"dream", "--audio-service", "abc"}), 1);
+    EXPECT_EQ(RunSettingsParseExpectExit({"dream", "--audio-service"}), 1);
+
+    /* 6d. UsageArguments (--help) documents --audio-service and console hotkeys */
+    {
+        CSettings s;
+        std::string usage(s.UsageArguments());
+        EXPECT_TRUE(usage.find("--audio-service") != std::string::npos);
+        EXPECT_TRUE(usage.find("Console hotkeys") != std::string::npos);
+        EXPECT_TRUE(usage.find("1-4") != std::string::npos);
+        EXPECT_TRUE(usage.find("Space") != std::string::npos);
+        EXPECT_TRUE(usage.find("Ctrl-C") != std::string::npos);
+    }
+
+    /* 6e. Selected audio service survives ResetServicesStreams / ResetCurSelAudDatServ
+       and still permits runtime switching via SetCurSelAudioService */
+    {
+        CParameter Param;
+        Param.eReceiverMode = RM_DRM;
+        Param.SetDefaultAudioService(1); /* --audio-service 2 */
+
+        /* Out-of-range SetDefaultAudioService is safely ignored */
+        Param.SetDefaultAudioService(-1);
+        Param.SetDefaultAudioService(MAX_NUM_SERVICES);
+        EXPECT_EQ(Param.GetDefaultAudioService(), 1);
+        EXPECT_EQ(Param.GetCurSelAudioService(), 1);
+
+        /* Copy constructor & assignment preserve default & selected service */
+        CParameter ParamCopy(Param);
+        EXPECT_EQ(ParamCopy.GetDefaultAudioService(), 1);
+        EXPECT_EQ(ParamCopy.GetCurSelAudioService(), 1);
+        CParameter ParamAssigned;
+        ParamAssigned = Param;
+        EXPECT_EQ(ParamAssigned.GetDefaultAudioService(), 1);
+        EXPECT_EQ(ParamAssigned.GetCurSelAudioService(), 1);
+
+        /* Simulated SetInStartMode() before lock must keep CLI-selected service */
+        Param.ResetServicesStreams();
+        Param.ResetCurSelAudDatServ();
+        EXPECT_EQ(Param.GetCurSelAudioService(), 1);
+
+        /* Single-service station: only Service[0] has audio; Service[1] is unused but safe */
+        Param.Service[0].iServiceID = 0x1111;
+        Param.Service[0].eAudDataFlag = CService::SF_AUDIO;
+        Param.Service[0].AudioParam.iStreamID = 0;
+        EXPECT_EQ(Param.GetCurSelAudioService(), 1);
+        EXPECT_EQ(Param.GetAudioParam(1).iStreamID, STREAM_ID_NOT_USED);
+        EXPECT_EQ(Param.GetStreamLen(STREAM_ID_NOT_USED), 0);
+
+        /* Runtime override via ConsoleIO / GUI still works and triggers InitsForAudParam */
+        alignas(16) static unsigned char s_dummyRecStorage[64] = {};
+        Param.pDRMRec = reinterpret_cast<CDRMReceiver*>(s_dummyRecStorage);
+        g_iInitsForAudParamCount.store(0);
+
+        Param.SetCurSelAudioService(0);
+        EXPECT_EQ(Param.GetCurSelAudioService(), 0);
+        EXPECT_EQ(g_iInitsForAudParamCount.load(), 1);
+
+        /* Invalid/out-of-range runtime selection is ignored */
+        Param.SetCurSelAudioService(-1);
+        Param.SetCurSelAudioService(MAX_NUM_SERVICES);
+        Param.SetCurSelAudioService(2); /* Service[2] has no audio stream */
+        EXPECT_EQ(Param.GetCurSelAudioService(), 0);
+        EXPECT_EQ(g_iInitsForAudParamCount.load(), 1);
+
+        /* Brief unlock & re-sync to same station restores runtime-selected Service[0] */
+        Param.ResetServicesStreams();
+        Param.ResetCurSelAudDatServ();
+        EXPECT_EQ(Param.GetCurSelAudioService(), 1); /* back to default while unlocked */
+        Param.SetServiceID(0, 0x1111);
+        EXPECT_EQ(Param.GetCurSelAudioService(), 0); /* restored on same service ID */
+
+        /* Retune to a different station keeps CLI-requested default service (index 1) */
+        Param.ResetServicesStreams();
+        Param.ResetCurSelAudDatServ();
+        Param.SetServiceID(0, 0x2222);
+        Param.SetServiceID(1, 0x3333);
+        EXPECT_EQ(Param.GetCurSelAudioService(), 1);
+
+        /* AM mode resets audio service safely to 0 */
+        Param.eReceiverMode = RM_AM;
+        Param.ResetCurSelAudDatServ();
+        EXPECT_EQ(Param.GetCurSelAudioService(), 0);
+
+        Param.pDRMRec = nullptr;
+    }
+}
+
+/* 7. Non-Qt CMutex real locking + TSAN concurrent stress test (zero races, zero deadlocks) */
 static void test_nonqt_cmutex_and_tsan_concurrency()
 {
     std::cout << "[TEST] test_nonqt_cmutex_and_tsan_concurrency" << std::endl;
@@ -1015,6 +1190,7 @@ int main()
     test_tlv_xml_and_image_magic();
     test_slideshow_vs_logo_and_retune_reset();
     test_sdc_receive_and_parameter_lifecycle();
+    test_audio_service_cli_and_lifecycle();
     test_nonqt_cmutex_and_tsan_concurrency();
 
     if (g_iFailures != 0)

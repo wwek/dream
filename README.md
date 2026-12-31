@@ -43,6 +43,29 @@ qmake CONFIG+=owrx dream.pro && make -j$(nproc)
 
 ```
 
+## Console Usage & Audio Service Selection
+
+### Headless / Non-TTY Audio Service Selection
+
+Use `--audio-service <1-4>` to choose the initial audio service (1-based, default `1`) when running Dream without an interactive TTY (e.g. piped SDR streams, systemd services, or OpenWebRX+):
+
+```bash
+# Decode the 2nd audio service in headless pipe mode
+./dream -c 6 --sigsrate 48000 --audsrate 48000 --audio-service 2 -I - -O -
+```
+
+### Interactive Console Hotkeys
+
+When running in an interactive terminal (`ConsoleIO`), the following hotkeys are available:
+
+| Key | Action |
+| --- | --- |
+| `1` - `4` | Select audio service 1...4 |
+| `Space` | Toggle between signal info and service info |
+| `F` | Display both signal info and service info |
+| `N` | Toggle console display on/off |
+| `Q` / `Ctrl-C` | Quit |
+
 ## Features
 
 ✅ **xHE-AAC Decoding Support**

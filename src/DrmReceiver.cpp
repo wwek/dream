@@ -1598,6 +1598,12 @@ CDRMReceiver::LoadSettings()
     /* Anti-aliasing LPF flag (default: disabled) */
     Parameters.SetEnableAudioLPF(s.Get("Receiver", "audiolpf", false));
 
+    /* Initial audio service selection (1-based: 1..4 -> 0-based: 0..3) */
+    int iAudioService = s.Get("Receiver", "audioservice", 1);
+    if (iAudioService < 1 || iAudioService > MAX_NUM_SERVICES)
+        iAudioService = 1;
+    Parameters.SetDefaultAudioService(iAudioService - 1);
+
     /* Bandpass filter flag */
     FreqSyncAcq.SetRecFilter(s.Get("Receiver", "filter", false));
 

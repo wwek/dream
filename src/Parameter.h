@@ -919,6 +919,17 @@ public:
     int GetCurSelAudioService() const {
         return iCurSelAudioService;
     }
+    void SetDefaultAudioService(const int iNewService) {
+        if ((iNewService >= 0) && (iNewService < MAX_NUM_SERVICES))
+        {
+            iDefaultAudioService = iNewService;
+            iCurSelAudioService = iNewService;
+            LastAudioService.Reset();
+        }
+    }
+    int GetDefaultAudioService() const {
+        return iDefaultAudioService;
+    }
     void SetCurSelDataService(const int iNewService);
     int GetCurSelDataService() const {
 #ifndef QT_CORE_LIB
@@ -970,7 +981,9 @@ public:
 
     void ResetCurSelAudDatServ()
     {
-        iCurSelAudioService = 0;
+        iCurSelAudioService = (eReceiverMode == RM_AM || eReceiverMode == RM_FM)
+                                  ? 0
+                                  : iDefaultAudioService;
         iCurSelDataService = 0;
     }
 
@@ -1292,6 +1305,7 @@ protected:
 
     /* Current selected audio service for processing */
     int iCurSelAudioService;
+    int iDefaultAudioService;
     int iCurSelDataService;
 
     ERobMode eRobustnessMode;	/* E.g.: Mode A, B, C or D */

@@ -332,6 +332,21 @@ CSettings::ParseArguments(int argc, char **argv)
 			continue;
 		}
 
+		/* Audio service selection (1-based: 1..4) -------------------------- */
+		if (GetNumericArgument(argc, argv, i, "--audio-service", "--audio-service",
+							   1, MAX_NUM_SERVICES, rArgument))
+		{
+			if (rArgument != int (rArgument))
+			{
+				cerr << argv[0] << ": ";
+				cerr << "'--audio-service' needs an integer argument between 1 and "
+					<< MAX_NUM_SERVICES << endl;
+				exit(1);
+			}
+			Put("Receiver", "audioservice", int (rArgument));
+			continue;
+		}
+
 		/* Bandpass filter flag --------------------------------------------- */
 		if (GetNumericArgument(argc, argv, i, "-F", "--filter",
 							   0, 1, rArgument))
@@ -690,6 +705,7 @@ CSettings::UsageArguments()
 		"  -m <b>, --muteaudio <b>      mute audio output (0: off; 1: on)\n"
 		"  -b <b>, --reverb <b>         audio reverberation on drop-out (0: off; 1: on)\n"
 		"  --audio-lpf <b>              anti-aliasing low-pass filter before resampling (0: off, default; 1: on)\n"
+		"  --audio-service <n>          select initial audio service (allowed range: 1...4, default: 1)\n"
 		"  -f <s>, --fileio <s>         disable sound card, use file <s> instead\n"
 		"  -w <s>, --writewav <s>       write output to wave file\n"
 		"  -S <r>, --fracwinsize <r>    freq. acqu. search window size [Hz] (-1.0: sample rate / 2 (default))\n"
@@ -740,6 +756,13 @@ CSettings::UsageArguments()
 		"  --status-socket <s>          Unix domain socket path for status broadcast\n"
 		"  -v, --version                display version information\n"
 		"  -h, -?, --help               this help text\n"
+		"\n"
+		"Console hotkeys (interactive TTY mode):\n"
+		"  1-4                          select audio service 1...4\n"
+		"  Space                        toggle between signal info and service info\n"
+		"  F                            display both signal info and service info\n"
+		"  N                            toggle console display on/off\n"
+		"  Q, Ctrl-C                    quit\n"
 		"\n"
 		"Example: $EXECNAME -p --sampleoff -0.23 -i 2"
 #ifdef QT_NETWORK_LIB

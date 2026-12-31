@@ -133,6 +133,7 @@ CParameter::CParameter():
     rSigStr(0.0),
     rIFSigStr(0.0),
     iCurSelAudioService(0),
+    iDefaultAudioService(0),
     iCurSelDataService(0),
     eRobustnessMode(RM_ROBUSTNESS_MODE_B),
     eSpectOccup(SO_3),
@@ -248,6 +249,7 @@ CParameter::CParameter(const CParameter& p):
     rSigStr(p.rSigStr),
     rIFSigStr(p.rIFSigStr),
     iCurSelAudioService(p.iCurSelAudioService),
+    iDefaultAudioService(p.iDefaultAudioService),
     iCurSelDataService(p.iCurSelDataService),
     eRobustnessMode(p.eRobustnessMode),
     eSpectOccup(p.eSpectOccup),
@@ -359,6 +361,7 @@ CParameter& CParameter::operator=(const CParameter& p)
     rSigStr = p.rSigStr;
     rIFSigStr = p.rIFSigStr;
     iCurSelAudioService = p.iCurSelAudioService;
+    iDefaultAudioService = p.iDefaultAudioService;
     iCurSelDataService = p.iCurSelDataService;
     eRobustnessMode = p.eRobustnessMode;
     eSpectOccup = p.eSpectOccup;
@@ -384,7 +387,9 @@ void CParameter::ResetServicesStreams()
         /* Store informations about last service selected
          * so the current service can be selected automatically after a resync */
 
-        if (iCurSelAudioService > 0)
+        if ((iCurSelAudioService >= 0) &&
+            (iCurSelAudioService < MAX_NUM_SERVICES) &&
+            (iCurSelAudioService != iDefaultAudioService))
             LastAudioService.Save(iCurSelAudioService, Service[iCurSelAudioService].iServiceID);
 
         if (iCurSelDataService > 0)
@@ -879,7 +884,8 @@ void CParameter::SetCurSelAudioService(const int iNewService)
        contain an audio service. If not, keep the old ID. In that case it is
        possible to select a "data-only" service and still listen to the audio of
        the last selected service */
-    if ((iCurSelAudioService != iNewService) &&
+    if ((iNewService >= 0) && (iNewService < MAX_NUM_SERVICES) &&
+            (iCurSelAudioService != iNewService) &&
             (Service[iNewService].AudioParam.iStreamID != STREAM_ID_NOT_USED))
     {
         iCurSelAudioService = iNewService;
@@ -963,9 +969,11 @@ void CParameter::SetServiceID(const int iShortID, const uint32_t iNewServiceID)
         /* If the receiver has lost the sync automatically restore
         	last current service selected */
 
-        if ((iShortID > 0) && (iNewServiceID > 0))
+        if (iNewServiceID > 0)
         {
-            if (LastAudioService.iServiceID == iNewServiceID)
+            if ((LastAudioService.iServiceID == iNewServiceID) &&
+                (LastAudioService.iService >= 0) &&
+                (LastAudioService.iService < MAX_NUM_SERVICES))
             {
                 /* Restore last audio service selected */
                 iCurSelAudioService = LastAudioService.iService;
@@ -976,7 +984,7 @@ void CParameter::SetServiceID(const int iShortID, const uint32_t iNewServiceID)
                 if (pDRMRec) pDRMRec->InitsForAudParam();
             }
 
-            if (LastDataService.iServiceID == iNewServiceID)
+            if ((iShortID > 0) && (LastDataService.iServiceID == iNewServiceID))
             {
                 /* Restore last data service selected */
                 iCurSelDataService = LastDataService.iService;
