@@ -909,7 +909,8 @@ public:
     };
     static const size_t MAX_DATA_APPLICATIONS = 32;
     void ClearDataApplications();
-    void AddDataApplication(const int iShortID, const CDataParam& NewDataParam);
+    bool AddDataApplication(const int iShortID, const CDataParam& NewDataParam);
+    void NotifyDataApplicationsChanged();
     std::vector<SDataApplication> GetDataApplications() const;
 
     void SetServiceParameters(int iShortID, const CService& newService);

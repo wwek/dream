@@ -107,7 +107,8 @@ protected:
     bool DataEntityType4(CVector<_BINARY>* pbiData, const int iLengthOfBody,
                              CParameter& Parameter, const bool bVersion);
     bool DataEntityType5(CVector<_BINARY>* pbiData, const int iLengthOfBody,
-                             CParameter& Parameter, const bool bVersion);
+                             CParameter& Parameter, const bool bVersion,
+                             bool& bAppChanged);
 // ...
     bool DataEntityType7(CVector<_BINARY>* pbiData, const int iLengthOfBody,
                              CParameter& Parameter, const bool bVersion);

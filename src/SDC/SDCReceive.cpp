@@ -111,6 +111,7 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
            InitsForAllModules() clears the list on a real reconfiguration. */
         int			iLengthOfBody;
         bool	bError = false;
+        bool	bAppsChanged = false;
 
         /* Reset separation function */
         (*pbiData).ResetBitAccess();
@@ -171,7 +172,13 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
                 break;
 
             case 5: /* Type 5 */
-                bError = DataEntityType5(pbiData, iLengthOfBody, Parameter, bVersionFlag);
+                {
+                    bool bEntityAppChanged = false;
+                    bError = DataEntityType5(pbiData, iLengthOfBody, Parameter,
+                                             bVersionFlag, bEntityAppChanged);
+                    if (bEntityAppChanged)
+                        bAppsChanged = true;
+                }
                 break;
 
             case 7: /* Type 7 */
@@ -261,11 +268,24 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
                 }
             }
 
+            bool bAnySetDataParamChanged = false;
             for (int s = 0; s < MAX_NUM_SERVICES; s++)
             {
                 if (bHasBest[s])
+                {
+                    if (Parameter.GetDataParam(s) != BestParam[s])
+                        bAnySetDataParamChanged = true;
                     Parameter.SetDataParam(s, BestParam[s]);
+                }
             }
+            /* When a later SDC block adds or updates a non-smallest iPacketID
+               application on an existing service, BestParam[s] is unchanged so
+               SetDataParam() does not fire InitsForDataParam(). Notify the
+               receiver once so DataDecoder::InitInternal() registers the new
+               or updated packet-mode application. Steady-state repeated SDC
+               blocks have bAppsChanged == false (zero spurious re-inits). */
+            if (bAppsChanged && !bAnySetDataParamChanged)
+                Parameter.NotifyDataApplicationsChanged();
             Parameter.Unlock();
         }
 
@@ -700,8 +720,10 @@ bool CSDCReceive::DataEntityType4(CVector<_BINARY>* pbiData,
 bool CSDCReceive::DataEntityType5(CVector<_BINARY>* pbiData,
                                       const int iLengthOfBody,
                                       CParameter& Parameter,
-                                      const bool)
+                                      const bool,
+                                      bool& bAppChanged)
 {
+    bAppChanged = false;
     /* Short ID (the short ID is the index of the service-array) */
     const int iTempShortID = (*pbiData).Separate(2);
 
@@ -840,7 +862,7 @@ bool CSDCReceive::DataEntityType5(CVector<_BINARY>* pbiData,
        every entity would reinitialise the data decoder and destroy MOT data
        units that span several frames. */
     Parameter.Lock();
-    Parameter.AddDataApplication(iTempShortID, DataParam);
+    bAppChanged = Parameter.AddDataApplication(iTempShortID, DataParam);
     Parameter.Unlock();
 
     return false;

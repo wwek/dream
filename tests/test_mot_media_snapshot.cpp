@@ -706,10 +706,6 @@ static void test_sdc_receive_and_parameter_lifecycle()
     /* 5b. Per-ShortID stable SetDataParam (multi-service + sync stream + multi-app stability) */
     {
         CParameter Param;
-        CDRMReceiver* pFakeRec = reinterpret_cast<CDRMReceiver*>(0x1);
-        /* Avoid calling GetReceiverMode on fake pointer; test via direct CParameter without receiver first,
-           then verify operator!= and stability directly. */
-        (void)pFakeRec;
 
         std::vector<_BINARY> ent1;
         /* Service 0: packet IDs 2 and 0 on stream 1 */
@@ -759,7 +755,7 @@ static void test_sdc_receive_and_parameter_lifecycle()
         EXPECT_TRUE(a != b);
     }
 
-    /* 5d. AddDataApplication overwrites same (shortID, streamID, packetID), caps at 32, and ResetServicesStreams clears */
+    /* 5d. AddDataApplication return value, overwrite on same slot, cap at 32, and ResetServicesStreams clears */
     {
         CParameter Param;
         CDataParam p;
@@ -768,15 +764,18 @@ static void test_sdc_receive_and_parameter_lifecycle()
         p.iPacketID = 0;
         p.eAppDomain = CDataParam::AD_DAB_SPEC_APP;
         p.iUserAppIdent = DAB_AT_EPG;
-        Param.AddDataApplication(0, p);
+        EXPECT_TRUE(Param.AddDataApplication(0, p));   /* new entry -> true */
+        EXPECT_TRUE(!Param.AddDataApplication(0, p));  /* identical repeat -> false */
 
-        /* Change AppID on same slot -> overwrite, not duplicate */
+        /* Change AppID on same slot -> overwrite and return true, not duplicate */
         p.iUserAppIdent = DAB_AT_MOTSLIDESHOW;
-        Param.AddDataApplication(0, p);
+        EXPECT_TRUE(Param.AddDataApplication(0, p));
+        EXPECT_TRUE(!Param.AddDataApplication(0, p));
         EXPECT_EQ(Param.GetDataApplications().size(), static_cast<size_t>(1));
         EXPECT_EQ(Param.GetDataApplications()[0].DataParam.iUserAppIdent, DAB_AT_MOTSLIDESHOW);
 
-        /* Flood distinct slots -> capped at MAX_DATA_APPLICATIONS (32) */
+        /* Flood distinct slots -> capped at MAX_DATA_APPLICATIONS (32), dropped entries return false */
+        bool bSawDropped = false;
         for (int s = 0; s < MAX_NUM_SERVICES; ++s)
         {
             for (int st = 0; st < 16; ++st)
@@ -787,14 +786,85 @@ static void test_sdc_receive_and_parameter_lifecycle()
                     q.iStreamID = st;
                     q.ePacketModInd = CDataParam::PM_PACKET_MODE;
                     q.iPacketID = pid;
-                    Param.AddDataApplication(s, q);
+                    if (!Param.AddDataApplication(s, q) &&
+                        Param.GetDataApplications().size() >= CParameter::MAX_DATA_APPLICATIONS)
+                    {
+                        bSawDropped = true;
+                    }
                 }
             }
         }
+        EXPECT_TRUE(bSawDropped);
         EXPECT_TRUE(Param.GetDataApplications().size() <= CParameter::MAX_DATA_APPLICATIONS);
 
         Param.ResetServicesStreams();
         EXPECT_TRUE(Param.GetDataApplications().empty());
+    }
+
+    /* 5f. Multi-SDC-block sequential arrival & update of non-smallest iPacketID triggers re-init once */
+    {
+        CParameter Param;
+        Param.Service[0].iServiceID = 0x2468;
+        Param.Service[0].eAudDataFlag = CService::SF_AUDIO;
+        Param.iNumDataDecoderBits = 200 * SIZEOF__BYTE;
+
+        /* Attach a non-null aligned CDRMReceiver sentinel pointer so SetDataParam /
+           NotifyDataApplicationsChanged invoke our stub CDRMReceiver::InitsForDataParam(). */
+        alignas(16) static unsigned char s_dummyRecStorage[64] = {};
+        Param.pDRMRec = reinterpret_cast<CDRMReceiver*>(s_dummyRecStorage);
+        g_iInitsForDataParamCount.store(0);
+
+        CSDCReceive sdcRx;
+        CTestDataDecoder decoder;
+
+        /* Block 1: arrives with PID 0 (EPG) only -> SetDataParam triggers InitsForDataParam once */
+        std::vector<_BINARY> blk1;
+        AppendType5PacketEntity(blk1, 0, 1, 0, 1, 50, DAB_AT_EPG);
+        CVector<_BINARY> sdcBlk1 = BuildSdcBlock(blk1);
+        Param.iNumSDCBitsPerSFrame = sdcBlk1.Size();
+        EXPECT_EQ(sdcRx.SDCParam(&sdcBlk1, Param), CSDCReceive::SR_OK);
+        EXPECT_EQ(g_iInitsForDataParamCount.load(), 1);
+        decoder.RunInit(Param);
+        EXPECT_EQ(decoder.GetAppType(0), CDataDecoder::AT_EPG);
+        EXPECT_EQ(decoder.GetAppType(1), CDataDecoder::AT_NOT_SUP);
+        EXPECT_TRUE(decoder.HasEpgApplication());
+        EXPECT_TRUE(!decoder.HasApplication(CDataDecoder::AT_JOURNALINE));
+
+        /* Block 2: later SDC block adds PID 1 (Journaline) on same service/stream.
+           BestParam[0] stays PID 0, so NotifyDataApplicationsChanged must trigger InitsForDataParam once! */
+        std::vector<_BINARY> blk2;
+        AppendType5PacketEntity(blk2, 0, 1, 1, 1, 50, DAB_AT_JOURNALINE);
+        CVector<_BINARY> sdcBlk2 = BuildSdcBlock(blk2);
+        Param.iNumSDCBitsPerSFrame = sdcBlk2.Size();
+        EXPECT_EQ(sdcRx.SDCParam(&sdcBlk2, Param), CSDCReceive::SR_OK);
+        EXPECT_EQ(g_iInitsForDataParamCount.load(), 2);
+        decoder.RunInit(Param);
+        EXPECT_EQ(decoder.GetAppType(0), CDataDecoder::AT_EPG);
+        EXPECT_EQ(decoder.GetAppType(1), CDataDecoder::AT_JOURNALINE);
+        EXPECT_TRUE(decoder.HasApplication(CDataDecoder::AT_JOURNALINE));
+
+        /* Block 3: steady-state repeat of PID 0 + PID 1 unchanged -> zero spurious re-inits */
+        std::vector<_BINARY> blk3;
+        AppendType5PacketEntity(blk3, 0, 1, 0, 1, 50, DAB_AT_EPG);
+        AppendType5PacketEntity(blk3, 0, 1, 1, 1, 50, DAB_AT_JOURNALINE);
+        CVector<_BINARY> sdcBlk3 = BuildSdcBlock(blk3);
+        Param.iNumSDCBitsPerSFrame = sdcBlk3.Size();
+        EXPECT_EQ(sdcRx.SDCParam(&sdcBlk3, Param), CSDCReceive::SR_OK);
+        EXPECT_EQ(g_iInitsForDataParamCount.load(), 2);
+
+        /* Block 4: dynamic update of non-smallest PID 1 (Journaline -> Slideshow) -> triggers once */
+        std::vector<_BINARY> blk4;
+        AppendType5PacketEntity(blk4, 0, 1, 1, 1, 50, DAB_AT_MOTSLIDESHOW);
+        CVector<_BINARY> sdcBlk4 = BuildSdcBlock(blk4);
+        Param.iNumSDCBitsPerSFrame = sdcBlk4.Size();
+        EXPECT_EQ(sdcRx.SDCParam(&sdcBlk4, Param), CSDCReceive::SR_OK);
+        EXPECT_EQ(g_iInitsForDataParamCount.load(), 3);
+        decoder.RunInit(Param);
+        EXPECT_EQ(decoder.GetAppType(1), CDataDecoder::AT_MOTSLIDESHOW);
+        EXPECT_TRUE(decoder.IsSlideshowApplication());
+        EXPECT_TRUE(!decoder.HasApplication(CDataDecoder::AT_JOURNALINE));
+
+        Param.pDRMRec = nullptr;
     }
 
     /* 5e. GetCurSelDataService ignores inactive/sync-stream service and falls back to attached audio service */

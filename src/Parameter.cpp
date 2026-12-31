@@ -795,11 +795,11 @@ void CParameter::ClearDataApplications()
     DataApplications.clear();
 }
 
-void CParameter::AddDataApplication(const int iShortID,
+bool CParameter::AddDataApplication(const int iShortID,
                                     const CDataParam& NewDataParam)
 {
     if (iShortID < 0 || iShortID >= MAX_NUM_SERVICES)
-        return;
+        return false;
 
     for (size_t i = 0; i < DataApplications.size(); i++)
     {
@@ -815,13 +815,24 @@ void CParameter::AddDataApplication(const int iShortID,
                    a.DataParam.iStreamID == NewDataParam.iStreamID);
         if (bSameSlot)
         {
-            a.DataParam = NewDataParam;
-            return;
+            if (a.DataParam != NewDataParam)
+            {
+                a.DataParam = NewDataParam;
+                return true;
+            }
+            return false;
         }
     }
     if (DataApplications.size() >= MAX_DATA_APPLICATIONS)
-        return;
+        return false;
     DataApplications.push_back(SDataApplication(iShortID, NewDataParam));
+    return true;
+}
+
+void CParameter::NotifyDataApplicationsChanged()
+{
+    if (pDRMRec)
+        pDRMRec->InitsForDataParam();
 }
 
 std::vector<CParameter::SDataApplication> CParameter::GetDataApplications() const

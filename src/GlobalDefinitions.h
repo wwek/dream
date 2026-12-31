@@ -310,7 +310,7 @@ public:
             return false;
         std::unique_lock<std::mutex> lock(mutex->Mutex, std::adopt_lock);
         bool bSignaled = true;
-        if (time == std::numeric_limits<unsigned long>::max())
+        if (time == (std::numeric_limits<unsigned long>::max)())
         {
             WaitCond.wait(lock);
         }

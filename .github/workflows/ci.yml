@@ -93,7 +93,11 @@ jobs:
           g++ -std=c++11 -O1 -g -fsanitize=thread -Isrc -DHAVE_STDINT_H -DHAVE_LIBZ \
             $CPP_SRCS build-tests/tsan/*.o -lfftw3 -lz -lpthread \
             -o build-tests/tsan/test_mot_media_snapshot_tsan
-          ./build-tests/tsan/test_mot_media_snapshot_tsan
+          if command -v setarch >/dev/null 2>&1; then
+            setarch "$(uname -m)" -R ./build-tests/tsan/test_mot_media_snapshot_tsan
+          else
+            ./build-tests/tsan/test_mot_media_snapshot_tsan
+          fi
 
   linux-qtconsole:
     name: Linux Qt Console
