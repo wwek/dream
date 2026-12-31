@@ -35,10 +35,11 @@
 #include "../util/Utilities.h"
 #include <algorithm>
 #include <assert.h>
+#include <atomic>
 #include <cctype>
 #include <cstring>
-#include <fstream>
 #include <iostream>
+#include <utility>
 #ifdef HAVE_LIBZ
 #include <zlib.h>
 #else
@@ -589,7 +590,10 @@ CMOTDABEnc::Reset()
 /******************************************************************************\
 * Decoder                                                                      *
 \******************************************************************************/
-CMOTDABDec::CMOTDABDec():MOTmode (unknown), MOTHeaders(),
+CMOTDABDec::CMOTDABDec():
+MediaMutex(), EpgMedia(), PictureMedia(), PendingMedia(),
+iPendingMediaBytes(0), SeenMedia(), ePictureKind(CMediaSnapshot::MK_LOGO),
+MOTmode (unknown), MOTHeaders(),
 MOTDirectoryEntity(), MOTDirComprEntity(),
 MOTDirectory(), MOTCarousel(), qiNewObjects()
 {
@@ -599,43 +603,285 @@ MOTDirectory(), MOTCarousel(), qiNewObjects()
 bool
 CMOTDABDec::NewObjectAvailable()
 {
+#ifdef QT_CORE_LIB
+	QMutexLocker locker(&guard);
+#endif
 	return !qiNewObjects.empty();
 }
 
 void
 CMOTDABDec::GetNextObject(CMOTObject & NewMOTObject)
 {
-	TTransportID firstNew;
 #ifdef QT_CORE_LIB
-	guard.lock();
-	if(qiNewObjects.empty())
+	QMutexLocker locker(&guard);
+	if (qiNewObjects.empty())
+		blocker.wait(&guard, 1000);
+	if (!qiNewObjects.empty())
 	{
-		if(blocker.wait(&guard, 1000))
+		const TTransportID firstNew = qiNewObjects.front();
+		qiNewObjects.pop();
+		std::map < TTransportID, CMOTObject >::iterator it =
+			MOTCarousel.find(firstNew);
+		if (it != MOTCarousel.end())
+			NewMOTObject = it->second;
+	}
+#else
+	if (qiNewObjects.empty())
+		return;
+	const TTransportID firstNew = qiNewObjects.front();
+	qiNewObjects.pop();
+	std::map < TTransportID, CMOTObject >::iterator it =
+		MOTCarousel.find(firstNew);
+	if (it != MOTCarousel.end())
+		NewMOTObject = it->second;
+#endif
+}
+
+/* Process-wide atomic serial to order media objects across all CMOTDABDec instances. */
+static std::atomic<unsigned long long> g_uiMediaSerial(0);
+
+static uint64_t Fnv1a64(const unsigned char *p, size_t n)
+{
+	uint64_t h = 14695981039346656037ULL;
+	for (size_t i = 0; i < n; ++i)
+	{
+		h ^= static_cast<uint64_t>(p[i]);
+		h *= 1099511628211ULL;
+	}
+	return h;
+}
+
+static bool IsXmlRoot (const unsigned char *p, size_t n, const char *pszRoot)
+{
+	size_t i = 0;
+
+	/* skip optional UTF-8 BOM */
+	if (n >= 3 && p[0] == 0xEF && p[1] == 0xBB && p[2] == 0xBF)
+		i = 3;
+
+	/* skip leading whitespace, XML declarations / processing instructions,
+	   and XML comments (<!-- ... -->) */
+	for (;;)
+	{
+		while (i < n && (p[i] == ' ' || p[i] == '\t' || p[i] == '\r' || p[i] == '\n'))
+			i++;
+
+		if (i + 2 <= n && p[i] == '<' && p[i + 1] == '?')
 		{
-			if(!qiNewObjects.empty())
-			{
-				firstNew = qiNewObjects.front();
-				qiNewObjects.pop();
-			}
+			size_t j = i + 2;
+			while (j + 1 < n && !(p[j] == '?' && p[j + 1] == '>'))
+				j++;
+			if (j + 1 >= n)
+				return false;
+			i = j + 2;
+			continue;
+		}
+
+		if (i + 4 <= n && p[i] == '<' && p[i + 1] == '!' &&
+		    p[i + 2] == '-' && p[i + 3] == '-')
+		{
+			size_t j = i + 4;
+			while (j + 2 < n && !(p[j] == '-' && p[j + 1] == '-' && p[j + 2] == '>'))
+				j++;
+			if (j + 2 >= n)
+				return false;
+			i = j + 3;
+			continue;
+		}
+
+		break;
+	}
+
+	const size_t iRootLen = strlen(pszRoot);
+	/* Reject truncated root tags (e.g. bare "<epg" with no delimiter following) */
+	if (i + iRootLen >= n || memcmp(p + i, pszRoot, iRootLen) != 0)
+		return false;
+
+	const unsigned char c = p[i + iRootLen];
+	return (c == '>' || c == '/' || c == ' ' || c == '\t' || c == '\r' || c == '\n');
+}
+
+bool
+CMOTDABDec::IsEpgObject(CMOTObject &Obj)
+{
+	/* ETSI TS 102 371 EPG is carried as MOT content type 7 */
+	if (Obj.iContentType == 7)
+		return true;
+
+	/* Only fall back to content sniffing when no content type was signalled */
+	if (Obj.iContentType != 0)
+		return false;
+
+	const int iRawSize = Obj.Body.vecData.Size();
+	if (iRawSize < 2)
+		return false;
+	const size_t n = static_cast<size_t>(iRawSize);
+	const unsigned char *p =
+		reinterpret_cast < const unsigned char * >(&Obj.Body.vecData[0]);
+
+	/* Binary TLV (TS 102 371): top-level tags 0x02 (<epg>) and 0x03
+	   (<serviceInformation>), followed by the length coded as 1 byte
+	   (< 0xFE), 0xFE + 2 bytes or 0xFF + 3 bytes. Require exact length match
+	   and at least 2 bytes of payload. */
+	if (p[0] == 0x02 || p[0] == 0x03)
+	{
+		size_t iHdr = 2;
+		size_t iLen = 0;
+		if (p[1] < 0xFE)
+			iLen = p[1];
+		else if (p[1] == 0xFE)
+		{
+			if (n < 4)
+				return false;
+			iLen = ((size_t) p[2] << 8) | p[3];
+			iHdr = 4;
+		}
+		else
+		{
+			if (n < 5)
+				return false;
+			iLen = ((size_t) p[2] << 16) | ((size_t) p[3] << 8) | p[4];
+			iHdr = 5;
+		}
+		if (iLen >= 2 && iHdr + iLen == n)
+			return true;
+	}
+
+	/* Plain XML EPG: root element <epg> or <serviceInformation>. This
+	   explicitly excludes SVG / HTML / arbitrary XML documents. */
+	return IsXmlRoot(p, n, "<epg") || IsXmlRoot(p, n, "<serviceInformation");
+}
+
+bool
+CMOTDABDec::IsPictureObject(CMOTObject &Obj)
+{
+	/* MOT content type 2 is "image" */
+	if (Obj.iContentType == 2)
+		return true;
+
+	/* case-insensitive "image/" MIME type */
+	std::string strMime = Obj.strMimeType;
+	for (size_t i = 0; i < strMime.size(); i++)
+		strMime[i] = (char) tolower((unsigned char) strMime[i]);
+	if (strMime.compare(0, 6, "image/") == 0)
+		return true;
+
+	if (Obj.iContentType != 0)
+		return false;
+
+	const int iRawSize = Obj.Body.vecData.Size();
+	if (iRawSize < 3)
+		return false;
+	const size_t n = static_cast<size_t>(iRawSize);
+	const unsigned char *p =
+		reinterpret_cast < const unsigned char * >(&Obj.Body.vecData[0]);
+	/* JPEG: FF D8 FF */
+	if (n >= 3 && p[0] == 0xFF && p[1] == 0xD8 && p[2] == 0xFF)
+		return true;
+	/* PNG: 8-byte signature \x89PNG\r\n\x1a\n */
+	if (n >= 8 && p[0] == 0x89 && p[1] == 'P' && p[2] == 'N' && p[3] == 'G' &&
+	    p[4] == 0x0D && p[5] == 0x0A && p[6] == 0x1A && p[7] == 0x0A)
+		return true;
+	/* GIF: GIF87a or GIF89a */
+	if (n >= 6 && p[0] == 'G' && p[1] == 'I' && p[2] == 'F' && p[3] == '8' &&
+	    (p[4] == '7' || p[4] == '9') && p[5] == 'a')
+		return true;
+	return false;
+}
+
+void
+CMOTDABDec::UpdateMediaSnapshot(CMOTObject &Obj)
+{
+	const int iRawSize = Obj.Body.vecData.Size();
+	if (iRawSize <= 0)
+		return;
+	const size_t iSize = static_cast<size_t>(iRawSize);
+
+	const bool bEpg = IsEpgObject(Obj);
+	const bool bPicture = !bEpg && IsPictureObject(Obj);
+	if (!bEpg && !bPicture)
+		return;
+
+	/* Do not copy arbitrarily large payloads into the status snapshot */
+	const size_t iMaxSize = bEpg ? MAX_EPG_SNAPSHOT_BYTES : MAX_IMAGE_SNAPSHOT_BYTES;
+	if (iSize > iMaxSize)
+		return;
+
+	const unsigned char *pData =
+		reinterpret_cast < const unsigned char * >(&Obj.Body.vecData[0]);
+	const uint64_t uiHash = Fnv1a64(pData, iSize);
+
+	CMutexLocker locker(MediaMutex);
+
+	const CMediaSnapshot::EMediaKind eKind =
+		bEpg ? CMediaSnapshot::MK_EPG : ePictureKind;
+
+	/* Deduplicate across multi-file carousels (e.g. rotating EIB/EHB or
+	   multiple logo sizes) using a bounded per-packet LRU fingerprint cache. */
+	for (std::deque<CMediaFingerprint>::iterator it = SeenMedia.begin();
+	     it != SeenMedia.end(); ++it)
+	{
+		if (it->eKind == eKind && it->iSize == iSize &&
+		    it->uiHash == uiHash && it->strName == Obj.strName)
+		{
+			CMediaFingerprint hit = *it;
+			SeenMedia.erase(it);
+			SeenMedia.push_back(std::move(hit));
+			return;
 		}
 	}
+
+	CMediaFingerprint fp;
+	fp.strName = Obj.strName;
+	fp.iSize = iSize;
+	fp.uiHash = uiHash;
+	fp.eKind = eKind;
+	SeenMedia.push_back(std::move(fp));
+	while (SeenMedia.size() > MAX_SEEN_MEDIA_ENTRIES)
+		SeenMedia.pop_front();
+
+	CMediaSnapshot Snap;
+	Snap.bValid = true;
+	Snap.bEpg = bEpg;
+	Snap.eKind = eKind;
+	Snap.uiSerial = g_uiMediaSerial.fetch_add(1, std::memory_order_relaxed) + 1;
+	Snap.iContentType = Obj.iContentType;
+	Snap.iContentSubType = Obj.iContentSubType;
+	Snap.iUniqueBodyVersion = Obj.iUniqueBodyVersion;
+	Snap.TransportID = Obj.TransportID;
+	Snap.strName = Obj.strName;
+	Snap.strMimeType = Obj.strMimeType;
+	Snap.strContentDescription = Obj.strContentDescription;
+	Snap.vecData.assign(pData, pData + iSize);
+
+	if (bEpg)
+		EpgMedia = Snap;
 	else
+		PictureMedia = Snap;
+
+	/* Keep every distinct completed object within both count and byte caps
+	   so a burst of objects (several logo sizes, EIB + EHB) is delivered
+	   one per status tick in order without unbounded memory growth. */
+	while (!PendingMedia.empty() &&
+	       (PendingMedia.size() >= MAX_PENDING_MEDIA_COUNT ||
+	        iPendingMediaBytes + iSize > MAX_PENDING_MEDIA_BYTES))
 	{
-		firstNew = qiNewObjects.front();
-		qiNewObjects.pop();
+		const size_t iFrontBytes = PendingMedia.front().vecData.size();
+		iPendingMediaBytes = (iPendingMediaBytes >= iFrontBytes)
+			? (iPendingMediaBytes - iFrontBytes) : 0;
+		PendingMedia.pop_front();
 	}
-	guard.unlock();
-#else
-	firstNew = qiNewObjects.front();
-	qiNewObjects.pop();
-#endif
-	NewMOTObject = MOTCarousel[firstNew];
+	iPendingMediaBytes += iSize;
+	PendingMedia.push_back(std::move(Snap));
 }
 
 void
 CMOTDABDec::DeliverIfReady(TTransportID TransportID)
 {
+	/* Note: In QT_CORE_LIB builds, caller (AddDataUnit / ProcessDirectory)
+	   already holds guard. */
 	CMOTObject & o = MOTCarousel[TransportID];
+	o.TransportID = TransportID;
 	if ((!o.bComplete) && o.bHasHeader && o.Body.Ready())
 	{
 		o.bComplete = true;
@@ -645,18 +891,13 @@ CMOTDABDec::DeliverIfReady(TTransportID TransportID)
 				/* Can't unzip so change the filename */
 				o.strName = string(o.strName.c_str()) + ".gz";
 		}
-		//cerr << o << endl;;
-		ostringstream ss; ss << o << endl;
+		/* Publish the completed object for the status snapshot. This is
+		   independent of the Qt GUI queue and therefore also works in
+		   console / OWRX builds. Never write over-the-air filenames to disk. */
+		UpdateMediaSnapshot(o);
 #ifdef QT_CORE_LIB
-		guard.lock();
 		qiNewObjects.push(TransportID);
 		blocker.wakeOne();
-		guard.unlock();
-#else
-		ofstream file;
-		file.open(o.strName.c_str());
-		file.write((char*)&o.Body.vecData[0], o.Body.vecData.Size());
-		file.close();		
 #endif
 	}
 }
@@ -784,6 +1025,9 @@ CMOTDABDec::AddDataUnit(CVector < _BINARY > &vecbiNewData)
 		if ((biSegmentFlag == 1) && (biUserAccFlag == 1) &&
 			(biTransportIDFlag == 1))
 		{
+#ifdef QT_CORE_LIB
+			QMutexLocker locker(&guard);
+#endif
 			/* don't make any assumptions about the order or interleaving of
 			   Data Groups from the same or different objects.
 			 */
@@ -816,7 +1060,9 @@ CMOTDABDec::AddDataUnit(CVector < _BINARY > &vecbiNewData)
 				/* if the header just got complete, see if the body is complete */
 				if (o.Ready())
 				{
-					MOTCarousel[TransportID].AddHeader(o.vecData);
+					CMOTObject & obj = MOTCarousel[TransportID];
+					obj.TransportID = TransportID;
+					obj.AddHeader(o.vecData);
 					DeliverIfReady(TransportID);
 				}
 			}
@@ -834,9 +1080,11 @@ CMOTDABDec::AddDataUnit(CVector < _BINARY > &vecbiNewData)
 				if (o == MOTCarousel.end())
 				{
 					/* we never saw this before */
-					MOTCarousel[TransportID].TransportID = TransportID;
+					(void) MOTCarousel[TransportID];
 					o = MOTCarousel.find(TransportID);
 				}
+				/* header and body can arrive in any order */
+				o->second.TransportID = TransportID;
 				/* is this an old object we have completed? */
 				if (o->second.bComplete == false)
 				{
@@ -1023,6 +1271,7 @@ CMOTDABDec::ProcessDirectory(CBitReassembler & MOTDir)
 	{
 		/* add each header to the carousel */
 		TTransportID tid = (TTransportID) MOTDir.vecData.Separate(16);
+		MOTCarousel[tid].TransportID = tid;
 		MOTCarousel[tid].AddHeader(MOTDir.vecData);
 		/* keep any bodies or body fragments previously received */
 		map < TTransportID, CByteReassembler >::iterator b = Body.find(tid);

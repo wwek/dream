@@ -103,8 +103,15 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
     if (permissive || CRCObject.CheckCRC((*pbiData).Separate(16)))
     {
         /* CRC-check successful, extract data from SDC-stream --------------- */
+        /* Keep the type 5 application list across SDC blocks. Clearing it
+           here opens a window in which the data decoder (running on another
+           thread) is reinitialised with an empty application set and loses
+           the EPG packet ID. AddDataApplication() refreshes entries by
+           (short ID, stream ID, packet ID, domain, user application id);
+           InitsForAllModules() clears the list on a real reconfiguration. */
         int			iLengthOfBody;
         bool	bError = false;
+        bool	bAppsChanged = false;
 
         /* Reset separation function */
         (*pbiData).ResetBitAccess();
@@ -165,7 +172,13 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
                 break;
 
             case 5: /* Type 5 */
-                bError = DataEntityType5(pbiData, iLengthOfBody, Parameter, bVersionFlag);
+                {
+                    bool bEntityAppChanged = false;
+                    bError = DataEntityType5(pbiData, iLengthOfBody, Parameter,
+                                             bVersionFlag, bEntityAppChanged);
+                    if (bEntityAppChanged)
+                        bAppsChanged = true;
+                }
                 break;
 
             case 7: /* Type 7 */
@@ -196,6 +209,84 @@ CSDCReceive::ERetStatus CSDCReceive::SDCParam(CVector<_BINARY>* pbiData,
             /* Count number of bits consumed (7 for length, 1 for version flag,
                4 for type = 12 plus actual entitiy body data) */
             iBitsConsumed += 12 + iNumBitsEntity;
+        }
+
+        /* Apply one stable DataParam per short ID (service).
+           Broadcasters such as CNR_1 attach several type 5 applications to the
+           same audio service / MSC stream; all of them are kept in
+           DataApplications and decoded by their packet ID. Selecting one stable
+           representative per short ID (preferring packet-mode with smallest
+           packet ID, falling back to synchronous stream mode if only sync
+           streams exist for that short ID) preserves multi-service and
+           synchronous-stream stations while keeping Service::DataParam constant
+           across SDC blocks so SetDataParam() does not reset the MOT decoder
+           on every SDC update. */
+        if (!bError)
+        {
+            Parameter.Lock();
+            const std::vector<CParameter::SDataApplication> Apps =
+                Parameter.GetDataApplications();
+            bool bHasBest[MAX_NUM_SERVICES];
+            CDataParam BestParam[MAX_NUM_SERVICES];
+            for (int s = 0; s < MAX_NUM_SERVICES; s++)
+                bHasBest[s] = false;
+
+            for (size_t i = 0; i < Apps.size(); i++)
+            {
+                const int s = Apps[i].iShortID;
+                const CDataParam& p = Apps[i].DataParam;
+                if (s < 0 || s >= MAX_NUM_SERVICES ||
+                    p.iStreamID == STREAM_ID_NOT_USED)
+                    continue;
+
+                if (!bHasBest[s])
+                {
+                    BestParam[s] = p;
+                    bHasBest[s] = true;
+                    continue;
+                }
+
+                const bool bNewPkt = (p.ePacketModInd == CDataParam::PM_PACKET_MODE);
+                const bool bCurPkt = (BestParam[s].ePacketModInd == CDataParam::PM_PACKET_MODE);
+                if (bNewPkt && !bCurPkt)
+                {
+                    BestParam[s] = p;
+                }
+                else if (bNewPkt && bCurPkt)
+                {
+                    if (p.iPacketID < BestParam[s].iPacketID ||
+                        (p.iPacketID == BestParam[s].iPacketID &&
+                         p.iStreamID < BestParam[s].iStreamID))
+                    {
+                        BestParam[s] = p;
+                    }
+                }
+                else if (!bNewPkt && !bCurPkt)
+                {
+                    if (p.iStreamID < BestParam[s].iStreamID)
+                        BestParam[s] = p;
+                }
+            }
+
+            bool bAnySetDataParamChanged = false;
+            for (int s = 0; s < MAX_NUM_SERVICES; s++)
+            {
+                if (bHasBest[s])
+                {
+                    if (Parameter.GetDataParam(s) != BestParam[s])
+                        bAnySetDataParamChanged = true;
+                    Parameter.SetDataParam(s, BestParam[s]);
+                }
+            }
+            /* When a later SDC block adds or updates a non-smallest iPacketID
+               application on an existing service, BestParam[s] is unchanged so
+               SetDataParam() does not fire InitsForDataParam(). Notify the
+               receiver once so DataDecoder::InitInternal() registers the new
+               or updated packet-mode application. Steady-state repeated SDC
+               blocks have bAppsChanged == false (zero spurious re-inits). */
+            if (bAppsChanged && !bAnySetDataParamChanged)
+                Parameter.NotifyDataApplicationsChanged();
+            Parameter.Unlock();
         }
 
         /* If error was detected, return proper error code */
@@ -629,8 +720,10 @@ bool CSDCReceive::DataEntityType4(CVector<_BINARY>* pbiData,
 bool CSDCReceive::DataEntityType5(CVector<_BINARY>* pbiData,
                                       const int iLengthOfBody,
                                       CParameter& Parameter,
-                                      const bool)
+                                      const bool,
+                                      bool& bAppChanged)
 {
+    bAppChanged = false;
     /* Short ID (the short ID is the index of the service-array) */
     const int iTempShortID = (*pbiData).Separate(2);
 
@@ -654,6 +747,18 @@ bool CSDCReceive::DataEntityType5(CVector<_BINARY>* pbiData,
 
     case 1: /* 1 */
         DataParam.ePacketModInd = CDataParam::PM_PACKET_MODE;
+
+        /* Packet mode requires 20 bits total (5 bits already consumed + 15
+           bits below), so iLengthOfBody must be at least 2 bytes (2*8+4=20).
+           If malformed (iLengthOfBody < 2), consume the remaining entity bits
+           and report an error without over-reading into the next entity. */
+        if (iLengthOfBody < 2)
+        {
+            const int iRemBits = iLengthOfBody * 8 - 1;
+            if (iRemBits > 0)
+                (*pbiData).Separate(iRemBits);
+            return true;
+        }
 
         /* Descriptor */
         /* Data unit indicator */
@@ -696,28 +801,68 @@ bool CSDCReceive::DataEntityType5(CVector<_BINARY>* pbiData,
     if (DataParam.ePacketModInd == CDataParam::PM_SYNCHRON_STR_MODE)
     {
         /* Not used */
-        (*pbiData).Separate(iLengthOfBody * 8 - 8);
-    }
-    else if (DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP)
-    {
-        /* rfu */
-        (*pbiData).Separate(5);
-
-        /* User application identifier */
-        DataParam.iUserAppIdent = (*pbiData).Separate(11);
-
-        /* Data fields as required by DAB application specification, not used */
-        (*pbiData).Separate(iLengthOfBody * 8 - 32);
+        const int iRemainingBits = iLengthOfBody * 8 - 8;
+        if (iRemainingBits > 0)
+            (*pbiData).Separate(iRemainingBits);
     }
     else
     {
-        /* AppIdent */
-        DataParam.iUserAppIdent = (*pbiData).Separate(iLengthOfBody * 8 - 16);
+        /* 20 bits (short ID, stream ID, mode, data unit, packet ID, domain,
+           packet length) have been read; the entity carries
+           iLengthOfBody * 8 + 4 bits in total. Never ask Separate() for more
+           bits than the entity actually contains: for short entities this
+           would read past the body, for long ones the 32-bit shift would
+           overflow. */
+        const int iRemainingBits = iLengthOfBody * 8 - 16;
+
+        if (DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP)
+        {
+            if (iRemainingBits >= 16)
+            {
+                /* rfu */
+                (*pbiData).Separate(5);
+
+                /* User application identifier */
+                DataParam.iUserAppIdent = (*pbiData).Separate(11);
+
+                /* Data fields as required by DAB application specification, not used */
+                if (iRemainingBits > 16)
+                    (*pbiData).Separate(iRemainingBits - 16);
+            }
+            else
+            {
+                if (iRemainingBits > 0)
+                    (*pbiData).Separate(iRemainingBits);
+                DataParam.iUserAppIdent = 0;
+            }
+        }
+        else
+        {
+            /* Application identifier: 16 bits */
+            if (iRemainingBits >= 16)
+            {
+                DataParam.iUserAppIdent = (*pbiData).Separate(16);
+
+                /* Remaining application specific bits are not used */
+                if (iRemainingBits > 16)
+                    (*pbiData).Separate(iRemainingBits - 16);
+            }
+            else
+            {
+                if (iRemainingBits > 0)
+                    (*pbiData).Separate(iRemainingBits);
+                DataParam.iUserAppIdent = 0;
+            }
+        }
     }
 
-    /* Set new parameters in global struct */
+    /* Keep this application alongside any other type 5 application carried
+       on the same service / stream. The single SetDataParam() call is done
+       once per SDC block by SDCParam() below: changing Service::DataParam for
+       every entity would reinitialise the data decoder and destroy MOT data
+       units that span several frames. */
     Parameter.Lock();
-    Parameter.SetDataParam(iTempShortID, DataParam);
+    bAppChanged = Parameter.AddDataApplication(iTempShortID, DataParam);
     Parameter.Unlock();
 
     return false;

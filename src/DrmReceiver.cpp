@@ -742,6 +742,9 @@ CDRMReceiver::SetInStartMode()
 
     Parameters.Unlock();
 
+    /* Clear any cached MOT media / flags before starting fresh acquisition */
+    DataDecoder.ResetMediaState();
+
     /* Initialization of the modules */
     InitsForAllModules();
 
@@ -1064,6 +1067,11 @@ void CDRMReceiver::updatePosition()
 void
 CDRMReceiver::InitsForAllModules()
 {
+    /* Full reconfiguration / retune: forget applications of the old station */
+    Parameters.Lock();
+    Parameters.ClearDataApplications();
+    Parameters.Unlock();
+
     if (downstreamRSCI.GetOutEnabled())
     {
         Parameters.bMeasureDelay = true;
@@ -1112,6 +1120,7 @@ CDRMReceiver::InitsForAllModules()
     DecodeRSIMDI.SetInitFlag();
     MSCDemultiplexer.SetInitFlag();
     AudioSourceDecoder.SetInitFlag();
+    DataDecoder.ResetMediaState();
     DataDecoder.SetInitFlag();
     WriteData.SetInitFlag();
 
@@ -1316,6 +1325,8 @@ CDRMReceiver::InitsForDataParam()
     Parameters.SetNumDataDecoderBits(Parameters.
                                      GetStreamLen(iDataStreamID) *
                                      SIZEOF__BYTE);
+    if (iDataStreamID == STREAM_ID_NOT_USED)
+        DataDecoder.ResetMediaState();
     DataDecoder.SetInitFlag();
 }
 

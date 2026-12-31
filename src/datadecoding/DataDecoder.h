@@ -36,6 +36,7 @@
 #include "../util/Vector.h"
 #include "DABMOT.h"
 #include "MOTSlideShow.h"
+#include <atomic>
 
 class CExperiment;
 class CJournaline;
@@ -69,12 +70,48 @@ class CDataDecoder:public CReceiverModul < _BINARY, _BINARY >
     enum EAppType
     { AT_NOT_SUP, AT_MOTSLIDESHOW, AT_JOURNALINE,
 	AT_BROADCASTWEBSITE, AT_TPEG, AT_DGPS, AT_TMC, AT_EPG,
-	    AT_JAVA, AT_EXPERIMENTAL, AT_DMB, AT_VOICE, AT_MIDDLEWARE, AT_IPDC
+	    AT_JAVA, AT_EXPERIMENTAL, AT_DMB, AT_VOICE, AT_MIDDLEWARE, AT_IPDC,
+	    AT_MOT_GENERIC
+    };
+
+    /* Aggregated media status + optional single popped pending media object,
+       read atomically under MediaStateMutex (never nested with Parameters.Lock). */
+    struct CMediaBroadcastState
+    {
+        bool bHasEpgApp;
+        bool bHasSlideshowApp;
+        bool bHasJournalineApp;
+        bool bHasEpgSnapshot;
+        bool bHasPendingMedia;
+        CMOTDABDec::CMediaSnapshot PendingObject;
+
+        CMediaBroadcastState()
+            : bHasEpgApp(false),
+              bHasSlideshowApp(false),
+              bHasJournalineApp(false),
+              bHasEpgSnapshot(false),
+              bHasPendingMedia(false),
+              PendingObject() {}
     };
 
     bool GetMOTObject (CMOTObject & NewPic, const EAppType eAppTypeReq);
     bool GetMOTDirectory (CMOTDirectory & MOTDirectoryOut, const EAppType eAppTypeReq);
-	CMOTDABDec *getApplication(int iPacketID) { return (iPacketID>=0 && iPacketID<3)?&MOTObject[iPacketID]:nullptr; }
+	CMOTDABDec *getApplication(int iPacketID) { return (iPacketID>=0 && iPacketID<MAX_NUM_PACK_PER_STREAM)?&MOTObject[iPacketID]:nullptr; }
+    /* Thread-safe copy of the latest EPG / image MOT objects collected from
+       all packet IDs (see CMOTDABDec::CMediaSnapshot). */
+    bool GetMediaSnapshots (CMOTDABDec::CMediaSnapshot & Epg,
+                            CMOTDABDec::CMediaSnapshot & Picture);
+    /* Pop the oldest completed MOT media object not yet sent to the status
+       broadcast (ordered by creation across packet IDs). */
+    bool PopPendingMedia (CMOTDABDec::CMediaSnapshot & Snapshot);
+    /* Single locked aggregation for StatusBroadcast (Phase 2). Never nests
+       with Parameters.Lock() and never copies snapshot payloads when only
+       checking availability. */
+    void CollectMediaBroadcastState (CMediaBroadcastState & State,
+                                     bool bConsumePending);
+    /* Thread-safe reset of media flags, snapshots, pending queues and dedup
+       caches (e.g. when retuning to an audio-only station or restarting). */
+    void ResetMediaState ();
     void GetNews (const int iObjID, CNews & News);
     EAppType GetAppType ()
     {
@@ -86,6 +123,19 @@ class CDataDecoder:public CReceiverModul < _BINARY, _BINARY >
             return eAppType[iPacketID];
         return AT_NOT_SUP;
     }
+    /* True only when the SDC type 5 application set contains a real MOT
+       Slideshow application (DAB AppID 2, ETSI TS 101 968).
+       MOT picture objects on their own (station logos carried in an EPG /
+       Broadcast Website / generic MOT carousel) do NOT constitute a slideshow
+       service. Thread-safe. */
+    bool IsSlideshowApplication() const;
+    /* True as soon as the SDC type 5 application set contains an EPG
+       data application (DAB AppID 7, or the CNR-1 0x5E0 / 1504 private EPG
+       carousel compatibility entry). Thread-safe. */
+    bool HasEpgApplication() const;
+    /* True when a packet-mode application of the given type is registered for
+       any packet ID on the active data stream. Thread-safe. */
+    bool HasApplication(EAppType eType) const;
 
   protected:
     class CDataUnit
@@ -119,6 +169,32 @@ class CDataDecoder:public CReceiverModul < _BINARY, _BINARY >
     uint32_t iOldJournalineServiceID;
 
     EAppType eAppType[MAX_NUM_PACK_PER_STREAM];
+
+    /* Leaf mutex protecting cross-thread media flags and snapshots.
+       Lock hierarchy: CModul::Mutex -> Parameters.Lock -> MediaStateMutex ->
+       CMOTDABDec::MediaMutex. Never acquire Parameters.Lock or CModul::Mutex
+       while holding MediaStateMutex. */
+    mutable CMutex MediaStateMutex;
+    EAppType eMediaAppType[MAX_NUM_PACK_PER_STREAM];
+    bool bSlideshowApp;
+    bool bEpgApp;
+    bool bJournalineApp;
+    std::atomic<bool> bForceReinit;
+
+    /* Signature of the SDC application configuration that the packet / MOT
+       state machine was initialised for. Repeated SDC blocks with the same
+       configuration must not reset long MOT data units. */
+    bool bInitConfigValid;
+    bool bLastInitOK;
+    std::string strInitConfig;
+
+    bool HasLocalApplication (EAppType eType) const
+    {
+        for (int i = 0; i < MAX_NUM_PACK_PER_STREAM; i++)
+            if (eAppType[i] == eType)
+                return true;
+        return false;
+    }
 
     virtual void InitInternal (CParameter & Parameters);
     virtual void ProcessDataInternal (CParameter & Parameters);

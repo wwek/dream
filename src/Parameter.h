@@ -182,7 +182,7 @@ public:
     }
 
     /* This function is needed to detect changes in the data service */
-    bool operator!=(const CDataParam DataParam)
+    bool operator!=(const CDataParam& DataParam) const
     {
         if (iStreamID != DataParam.iStreamID)
             return true;
@@ -198,9 +198,8 @@ public:
                 return true;
             if (eAppDomain != DataParam.eAppDomain)
                 return true;
-            if (DataParam.eAppDomain == AD_DAB_SPEC_APP)
-                if (iUserAppIdent != DataParam.iUserAppIdent)
-                    return true;
+            if (iUserAppIdent != DataParam.iUserAppIdent)
+                return true;
         }
         return false;
     }
@@ -896,6 +895,24 @@ public:
         return iFrequency;
     }
 
+    /* SDC data entity type 5 applications (one per short ID / stream /
+       packet ID / application).  A DRM station may attach packet-mode data
+       applications such as EPG or MOT Broadcast Website to an audio service
+       while the FAC still reports zero data services. */
+    struct SDataApplication
+    {
+        int iShortID;
+        CDataParam DataParam;
+        SDataApplication() : iShortID(0) {}
+        SDataApplication(int iID, const CDataParam& p)
+            : iShortID(iID), DataParam(p) {}
+    };
+    static const size_t MAX_DATA_APPLICATIONS = 32;
+    void ClearDataApplications();
+    bool AddDataApplication(const int iShortID, const CDataParam& NewDataParam);
+    void NotifyDataApplicationsChanged();
+    std::vector<SDataApplication> GetDataApplications() const;
+
     void SetServiceParameters(int iShortID, const CService& newService);
 
     void SetCurSelAudioService(const int iNewService);
@@ -904,6 +921,50 @@ public:
     }
     void SetCurSelDataService(const int iNewService);
     int GetCurSelDataService() const {
+#ifndef QT_CORE_LIB
+        /* Console / OWRX builds have no GUI to select a data service, so
+           iCurSelDataService stays at its default 0 (usually an audio
+           service) and the data decoder is never fed. Fall back to an active
+           packet-mode data service that carries an MSC stream, preferring
+           pure SF_DATA services signalled as EPG (DAB AppID 7) or MOT
+           Slideshow (2), and falling back to active audio services that
+           carry attached packet-mode data applications. */
+        if (iCurSelDataService >= 0 &&
+            iCurSelDataService < (int) Service.size() &&
+            Service[iCurSelDataService].IsActive() &&
+            Service[iCurSelDataService].DataParam.iStreamID != STREAM_ID_NOT_USED &&
+            Service[iCurSelDataService].DataParam.ePacketModInd == CDataParam::PM_PACKET_MODE)
+            return iCurSelDataService;
+
+        int iFirstData = -1;
+        int iFirstAttachedAudio = -1;
+        const int iNumServices = (int) Service.size();
+        for (int i = 0; i < iNumServices; i++)
+        {
+            const CService& s = Service[i];
+            if (!s.IsActive())
+                continue;
+            if (s.DataParam.iStreamID == STREAM_ID_NOT_USED ||
+                s.DataParam.ePacketModInd != CDataParam::PM_PACKET_MODE)
+                continue;
+            if (s.eAudDataFlag == CService::SF_DATA)
+            {
+                if (s.DataParam.eAppDomain == CDataParam::AD_DAB_SPEC_APP &&
+                    (s.DataParam.iUserAppIdent == 7 || s.DataParam.iUserAppIdent == 2))
+                    return i;
+                if (iFirstData < 0)
+                    iFirstData = i;
+            }
+            else if (iFirstAttachedAudio < 0)
+            {
+                iFirstAttachedAudio = i;
+            }
+        }
+        if (iFirstData >= 0)
+            return iFirstData;
+        if (iFirstAttachedAudio >= 0)
+            return iFirstAttachedAudio;
+#endif
         return iCurSelDataService;
     }
 
@@ -1067,6 +1128,7 @@ public:
 
     std::vector<CStream> Stream;
     std::vector<CService> Service;
+    std::vector<SDataApplication> DataApplications;
     std::vector<CRxStatus> AudioComponentStatus;
     std::vector<CRxStatus> DataComponentStatus;
 

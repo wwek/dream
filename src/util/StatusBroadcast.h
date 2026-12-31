@@ -92,10 +92,21 @@ private:
     void BroadcastToClients(const std::string& strJSON);
 
     /**
+     * @brief Enqueue and flush a JSON line to a single client
+     * @return false if the client disconnected or overflowed its send buffer
+     */
+    bool SendToClient(size_t iClientIndex, const std::string& strJSON);
+
+    /**
      * @brief Collect current DRM status as JSON string
+     * @param bConsumePending Pop at most one pending MOT media object when true
+     * @param pPoppedSerial Optional output for the popped media object's serial
+     * @param pReplayBaseJSON Optional output for status JSON without media_content
      * @return JSON string containing status information
      */
-    std::string CollectStatusJSON();
+    std::string CollectStatusJSON(bool bConsumePending = true,
+                                  unsigned long long* pPoppedSerial = nullptr,
+                                  std::string* pReplayBaseJSON = nullptr);
 
     /**
      * @brief Convert ETypeRxStatus to integer
@@ -142,12 +153,22 @@ private:
     CDRMReceiver*           pDRMReceiver;
     std::string             strSocketPath;
     int                     iServerFd;
-    std::vector<int>        vecClientFds;
+
+    /* Connected clients. strPending holds the unsent tail of a previous
+       broadcast when a non-blocking send() could not write the whole line
+       at once (partial write / EAGAIN). bNeedsCachedReplay is set for clients
+       connecting after earlier pending media was already drained so they still
+       receive the latest cached EPG / picture snapshot once. */
+    struct CClient
+    {
+        int         fd;
+        std::string strPending;
+        bool        bNeedsCachedReplay;
+    };
+    std::vector<CClient>    vecClients;
     std::thread             broadcastThread;
     std::atomic<bool>       bRunning;
-
-    // Media content tracking (to avoid duplicate pushes)
-    std::map<std::string, int> mapLastPushedMedia;  // key: "type_transportID", value: iUniqueBodyVersion
+    bool                    bAnyMediaConsumed;
 
     // Update interval in milliseconds (same as KiwiSDR GUI_CONTROL_UPDATE_TIME)
     static const int        UPDATE_INTERVAL_MS = 500;
