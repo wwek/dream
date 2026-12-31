@@ -50,6 +50,51 @@ jobs:
           ./dream --version | grep -q '2.2.5'
           ./dream --help
 
+      - name: Build and run MOT/media unit tests (normal + ThreadSanitizer)
+        run: |
+          set -e
+          mkdir -p build-tests/normal build-tests/tsan
+          C_SRCS="src/datadecoding/journaline/crc_8_16.c src/datadecoding/journaline/dabdgdec_impl.c src/datadecoding/journaline/log.c"
+          CPP_SRCS="tests/test_mot_media_snapshot.cpp \
+            src/datadecoding/DABMOT.cpp \
+            src/datadecoding/DataDecoder.cpp \
+            src/datadecoding/epgutil.cpp \
+            src/datadecoding/Experiment.cpp \
+            src/datadecoding/Journaline.cpp \
+            src/datadecoding/journaline/newsobject.cpp \
+            src/datadecoding/journaline/newssvcdec_impl.cpp \
+            src/datadecoding/journaline/NML.cpp \
+            src/datadecoding/journaline/Splitter.cpp \
+            src/SDC/SDCReceive.cpp \
+            src/SDC/audioparam.cpp \
+            src/Parameter.cpp \
+            src/ServiceInformation.cpp \
+            src/Version.cpp \
+            src/ofdmcellmapping/CellMappingTable.cpp \
+            src/tables/TableCarMap.cpp \
+            src/tables/TableFAC.cpp \
+            src/util/CRC.cpp \
+            src/util/Utilities.cpp \
+            src/util/Reassemble.cpp \
+            src/matlib/MatlibStdToolbox.cpp \
+            src/matlib/MatlibSigProToolbox.cpp"
+
+          for f in $C_SRCS; do
+            gcc -O1 -g -Isrc -c "$f" -o "build-tests/normal/$(basename "$f").o"
+          done
+          g++ -std=c++11 -O1 -g -Isrc -DHAVE_STDINT_H -DHAVE_LIBZ \
+            $CPP_SRCS build-tests/normal/*.o -lfftw3 -lz -lpthread \
+            -o build-tests/normal/test_mot_media_snapshot
+          ./build-tests/normal/test_mot_media_snapshot
+
+          for f in $C_SRCS; do
+            gcc -O1 -g -fsanitize=thread -Isrc -c "$f" -o "build-tests/tsan/$(basename "$f").o"
+          done
+          g++ -std=c++11 -O1 -g -fsanitize=thread -Isrc -DHAVE_STDINT_H -DHAVE_LIBZ \
+            $CPP_SRCS build-tests/tsan/*.o -lfftw3 -lz -lpthread \
+            -o build-tests/tsan/test_mot_media_snapshot_tsan
+          ./build-tests/tsan/test_mot_media_snapshot_tsan
+
   linux-qtconsole:
     name: Linux Qt Console
     runs-on: ubuntu-24.04
